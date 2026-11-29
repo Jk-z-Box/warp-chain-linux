@@ -535,6 +535,11 @@ func (s *Store) SetEndpointPoolState(id int64, inPool bool, role string) error {
 	return err
 }
 
+func (s *Store) ClearOtherActiveStatus(keepID int64) error {
+	_, err := s.db.Exec(`UPDATE endpoints SET status='candidate' WHERE status='active' AND id != ?`, keepID)
+	return err
+}
+
 func (s *Store) FindEndpointByIP(ip string) ([]Endpoint, error) {
 	rows, err := s.db.Query(`SELECT `+endpointSelectCols+` FROM endpoints WHERE ip=? ORDER BY port ASC, transport ASC`, ip)
 	if err != nil {

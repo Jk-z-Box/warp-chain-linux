@@ -396,6 +396,7 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 	if prev != nil && prev.Endpoint != nil && prev.Endpoint.ID != ep.ID {
 		_ = m.store.SetEndpointStatus(prev.Endpoint.ID, "candidate", nil)
 	}
+	_ = m.store.ClearOtherActiveStatus(ep.ID)
 	ep.Status = "active"
 	ep.InPool = true
 	if ep.PoolRole == "" {
@@ -894,6 +895,9 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 				if !m.allowsEndpoint(ep, snap) || ep.Status == "cooldown" {
 					continue
 				}
+				if snap.Warp.TeamJWT == "" && (strings.HasPrefix(ep.IP, "162.159.197.") || strings.HasPrefix(ep.IP, "2606:4700:102:")) {
+					continue
+				}
 				if _, isCD := cooldownSet[endpointKey(ep)]; isCD {
 					continue
 				}
@@ -1005,14 +1009,14 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 			}
 		}
 
-		// Batch verify fastest L1-sorted H2 IPs until valid_ip_count quota is reached
+		// Batch verify top L1-sorted H2 IPs (bounded by 45s & max 3*PoolSize candidates so scans always complete cleanly)
 		validMu.Lock()
 		curValidCount := len(validMap)
 		validMu.Unlock()
 		if curValidCount < snap.Scanner.ValidIPCount && len(h2Sorted) > 0 && snap.Warp.TransportPref != "h3" {
 			batchSize := snap.Scanner.PoolSize
-			if batchSize < 12 {
-				batchSize = 12
+			if batchSize < 10 {
+				batchSize = 10
 			}
 			var l1Port443 []store.Endpoint
 			for _, cand := range h2Sorted {
@@ -1023,7 +1027,15 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 					l1Port443 = append(l1Port443, cand)
 				}
 			}
-			for start := 0; start < len(l1Port443) && ctx.Err() == nil; start += batchSize {
+			maxBatchCands := snap.Scanner.PoolSize * 3
+			if maxBatchCands < 30 {
+				maxBatchCands = 30
+			}
+			if len(l1Port443) > maxBatchCands {
+				l1Port443 = l1Port443[:maxBatchCands]
+			}
+			batchCtx, batchCancel := context.WithTimeout(ctx, 45*time.Second)
+			for start := 0; start < len(l1Port443) && batchCtx.Err() == nil; start += batchSize {
 				validMu.Lock()
 				curValidCount = len(validMap)
 				validMu.Unlock()
@@ -1041,18 +1053,19 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 						ips = append(ips, b.IP)
 					}
 					updateProgress("l2_batch_masque_h2", end, len(l1Port443), ips[0])
-					_ = RunWarpscoutScanWithOpts(ctx, snap, m.bus, WarpscoutOptions{
-						Proto:      "masque-h2",
-						SNI:        snap.Warp.DefaultSNI,
-						Target:     strings.Join(ips, ","),
-						Port:       443,
-						TunnelJobs: snap.Scanner.ScanProbeConcurrency,
-						TimeoutSec: 3,
+					_ = RunWarpscoutScanWithOpts(batchCtx, snap, m.bus, WarpscoutOptions{
+						Proto:          "masque-h2",
+						SNI:            snap.Warp.DefaultSNI,
+						Target:         strings.Join(ips, ","),
+						Port:           443,
+						TunnelJobs:     snap.Scanner.ScanProbeConcurrency,
+						TimeoutSec:     2,
+						MasqueAttempts: 1,
 					}, nil, recordValid)
 				} else {
 					updateProgress("l2_batch_"+snap.Scanner.ScanProbeMode, end, len(l1Port443), "")
-					RateLimitedBatch(ctx, batch, snap.Scanner.ScanProbeConcurrency, snap.Scanner.RateLimitPPS, func(cand store.Endpoint) {
-						rtt, colo, _, loc, loss, pErr := ProbeEndpointByMode(ctx, snap, snap.Scanner.ScanProbeMode, cand, "")
+					RateLimitedBatch(batchCtx, batch, snap.Scanner.ScanProbeConcurrency, snap.Scanner.RateLimitPPS, func(cand store.Endpoint) {
+						rtt, colo, _, loc, loss, pErr := ProbeEndpointByMode(batchCtx, snap, snap.Scanner.ScanProbeMode, cand, "")
 						if pErr == nil && rtt > 0 {
 							cand.TunRTTMs = math.Round(rtt*100) / 100
 							cand.LossPct = loss
@@ -1067,10 +1080,40 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 					})
 				}
 			}
+			batchCancel()
 		}
 	}
 
+	// Supplement from existing verified DB candidates (TunRTTMs > 0) if this scan found fewer than ValidIPCount
 	validMu.Lock()
+	if len(validMap) < snap.Scanner.ValidIPCount {
+		if dbVerified, err := m.store.ListEndpoints("all", "all", 200); err == nil {
+			for _, ep := range dbVerified {
+				if len(validMap) >= snap.Scanner.ValidIPCount {
+					break
+				}
+				if ep.TunRTTMs <= 0 || ep.Status == "cooldown" || ep.Status == "banned" || ep.PoolRole == "exempt" {
+					continue
+				}
+				if !m.allowsEndpoint(ep, snap) || !MatchesColoFilter(ep.Colo, snap.Scanner.Colos, snap.Scanner.ExcludeColos) {
+					continue
+				}
+				if snap.Warp.TransportPref == "h3" && ep.Transport != "h3" {
+					continue
+				}
+				if snap.Warp.TransportPref == "h2" && ep.Transport != "h2" {
+					continue
+				}
+				if snap.Scanner.MaxLatencyMs > 0 && ep.TunRTTMs > float64(snap.Scanner.MaxLatencyMs) {
+					continue
+				}
+				if _, exists := validMap[endpointKey(ep)]; !exists {
+					ep.Score = ComputeScore(ep, snap.Scanner, snap.Warp)
+					validMap[endpointKey(ep)] = ep
+				}
+			}
+		}
+	}
 	newValid := make([]store.Endpoint, 0, len(validMap))
 	for _, ep := range validMap {
 		newValid = append(newValid, ep)

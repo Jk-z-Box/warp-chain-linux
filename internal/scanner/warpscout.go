@@ -49,15 +49,16 @@ type warpscoutEndpoint struct {
 }
 
 type WarpscoutOptions struct {
-	Proto        string // masque | masque-h2
-	SNI          string
-	IPv6         bool
-	WithSpeed    bool
-	Target       string // comma-separated IPs or CIDRs
-	Port         int    // if > 0, passes -port N
-	TunnelJobs   int    // -jt
-	TimeoutSec   int    // -t
-	SamplePerNet int    // -n
+	Proto          string // masque | masque-h2
+	SNI            string
+	IPv6           bool
+	WithSpeed      bool
+	Target         string // comma-separated IPs or CIDRs
+	Port           int    // if > 0, passes -port N
+	TunnelJobs     int    // -jt
+	TimeoutSec     int    // -t
+	SamplePerNet   int    // -n
+	MasqueAttempts int    // -masque-attempts
 }
 
 // ParseWarpscoutLine parses a single NDJSON line from `warpscout scan -stream-json`.
@@ -185,6 +186,9 @@ func RunWarpscoutScanWithOpts(
 	if opts.SamplePerNet > 0 {
 		args = append(args, "-n", strconv.Itoa(opts.SamplePerNet))
 	}
+	if opts.MasqueAttempts > 0 {
+		args = append(args, "-masque-attempts", strconv.Itoa(opts.MasqueAttempts))
+	}
 
 	cmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, args...)
 	cmd.Dir = workDir
@@ -264,13 +268,14 @@ func RunWarpscoutScan(
 		timeoutSec = 8
 	}
 	return RunWarpscoutScanWithOpts(ctx, cfg, bus, WarpscoutOptions{
-		Proto:      proto,
-		SNI:        sni,
-		IPv6:       ipv6,
-		WithSpeed:  withSpeed,
-		Target:     customTarget,
-		TunnelJobs: cfg.Scanner.ScanProbeConcurrency,
-		TimeoutSec: timeoutSec,
+		Proto:          proto,
+		SNI:            sni,
+		IPv6:           ipv6,
+		WithSpeed:      withSpeed,
+		Target:         customTarget,
+		TunnelJobs:     cfg.Scanner.ScanProbeConcurrency,
+		TimeoutSec:     timeoutSec,
+		MasqueAttempts: 2,
 	}, onProgress, onResult)
 }
 
