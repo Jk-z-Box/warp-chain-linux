@@ -103,6 +103,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/password", auth(s.handleChangePassword))
 	mux.HandleFunc("GET /api/status", auth(s.handleStatus))
 	mux.HandleFunc("POST /api/warp/register", auth(s.handleWarpRegister))
+	mux.HandleFunc("POST /api/warp/wg-register", auth(s.handleWarpWGRegister))
+	mux.HandleFunc("GET /api/warp/wg-account", auth(s.handleWarpWGAccount))
 	mux.HandleFunc("POST /api/warp/switch", auth(s.handleWarpSwitch))
 	mux.HandleFunc("POST /api/warp/speedtest", auth(s.handleWarpSpeedtest))
 	mux.HandleFunc("POST /api/service/reload", auth(s.handleServiceReload))
@@ -373,6 +375,42 @@ func (s *Server) handleWarpRegister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "id": acc.ID, "ipv4": acc.IPv4, "ipv6": acc.IPv6})
 }
 
+func (s *Server) handleWarpWGRegister(w http.ResponseWriter, r *http.Request) {
+	acc, err := s.usque.RegisterWG(r.Context())
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = s.monitor.BootstrapInitialTunnel(ctx)
+	}()
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"id":       acc.ID,
+		"ipv4":     acc.IPv4,
+		"ipv6":     acc.IPv6,
+		"reserved": acc.Reserved,
+	})
+}
+
+func (s *Server) handleWarpWGAccount(w http.ResponseWriter, r *http.Request) {
+	acc, err := s.usque.LoadWGAccount()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"registered": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"registered":      true,
+		"id":              acc.ID,
+		"ipv4":            acc.IPv4,
+		"ipv6":            acc.IPv6,
+		"peer_public_key": acc.PeerPublicKey,
+		"reserved":        acc.Reserved,
+	})
+}
+
 func (s *Server) handleWarpSwitch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EndpointID int64 `json:"endpoint_id"`
@@ -625,6 +663,23 @@ func (s *Server) handleEndpointAction(w http.ResponseWriter, r *http.Request) {
 			ep.RTTMs = rtt
 			if ep.TunRTTMs == 0 {
 				ep.TunRTTMs = rtt
+			}
+			ep.Score = scanner.ComputeScore(*ep, snap.Scanner, snap.Warp)
+			ep.LastCheckedAt = time.Now().Unix()
+			_ = s.store.SaveEndpointMetrics(ep)
+		} else {
+			rtt, colo, _, loc, loss, err := scanner.ProbeEndpointByMode(r.Context(), snap, "masque_tunnel", *ep, "")
+			if err != nil {
+				writeError(w, 500, err.Error())
+				return
+			}
+			ep.TunRTTMs = rtt
+			ep.LossPct = loss
+			if colo != "" {
+				ep.Colo = colo
+			}
+			if loc != "" {
+				ep.SeenAs = loc
 			}
 			ep.Score = scanner.ComputeScore(*ep, snap.Scanner, snap.Warp)
 			ep.LastCheckedAt = time.Now().Unix()
@@ -1211,6 +1266,8 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		c.Warp.TransportPref = incoming.Warp.TransportPref
 		c.Warp.DefaultSNI = incoming.Warp.DefaultSNI
 		c.Warp.MTU = incoming.Warp.MTU
+		c.Warp.WGMTU = incoming.Warp.WGMTU
+		c.Warp.WGReserved = append([]int(nil), incoming.Warp.WGReserved...)
 		c.Warp.UDPTimeoutSec = incoming.Warp.UDPTimeoutSec
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT

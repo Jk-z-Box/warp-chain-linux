@@ -37,13 +37,16 @@ type PathsConfig struct {
 	WarpscoutBin string `json:"warpscout_bin"`
 	DataDir      string `json:"data_dir"`
 	UsqueAccount string `json:"usque_account"`
+	WGAccount    string `json:"wg_account"`
 }
 
 type WarpConfig struct {
 	IPMode         string `json:"ip_mode"`          // auto | ipv4 | ipv6 | dual
-	TransportPref  string `json:"transport_pref"`   // auto | h3 | h2
+	TransportPref  string `json:"transport_pref"`   // auto | wg | masque | h3 | h2
 	DefaultSNI     string `json:"default_sni"`
 	MTU            int    `json:"mtu"`
+	WGMTU          int    `json:"wg_mtu"`
+	WGReserved     []int  `json:"wg_reserved"`
 	UDPTimeoutSec  int    `json:"udp_timeout_sec"`
 	ActiveSlots    int    `json:"active_slots"`     // 2 active + 1 staging = 10801..10803
 	BaseSlotPort   int    `json:"base_slot_port"`   // default 10801
@@ -196,12 +199,15 @@ func Default() *AppConfig {
 				WarpscoutBin: "/usr/local/bin/warpscout",
 				DataDir:      DefaultDataDir,
 				UsqueAccount: "/etc/warp-chain/usque-account.json",
+				WGAccount:    "/etc/warp-chain/wg-account.json",
 			},
 			Warp: WarpConfig{
 				IPMode:        "auto",
 				TransportPref: "auto",
 				DefaultSNI:    "consumer-masque.cloudflareclient.com",
 				MTU:           1280,
+				WGMTU:         1280,
+				WGReserved:    []int{},
 				UDPTimeoutSec: 120,
 				ActiveSlots:   2,
 				BaseSlotPort:  10801,
@@ -356,6 +362,9 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Paths.UsqueAccount == "" {
 		c.Paths.UsqueAccount = "/etc/warp-chain/usque-account.json"
 	}
+	if c.Paths.WGAccount == "" {
+		c.Paths.WGAccount = "/etc/warp-chain/wg-account.json"
+	}
 	if c.Warp.IPMode == "" {
 		c.Warp.IPMode = "auto"
 	}
@@ -367,6 +376,12 @@ func (c *AppConfig) EnsureDefaults() {
 	}
 	if c.Warp.MTU <= 0 {
 		c.Warp.MTU = 1280
+	}
+	if c.Warp.WGMTU <= 0 {
+		c.Warp.WGMTU = 1280
+	}
+	if c.Warp.WGReserved == nil {
+		c.Warp.WGReserved = []int{}
 	}
 	if c.Warp.UDPTimeoutSec <= 0 {
 		c.Warp.UDPTimeoutSec = 120
@@ -715,10 +730,20 @@ func copyNonNilStrings(in []string) []string {
 	return out
 }
 
+func copyNonNilInts(in []int) []int {
+	if len(in) == 0 {
+		return []int{}
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
+}
+
 func (c *AppConfig) Snapshot() ConfigData {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	cp := c.ConfigData
+	cp.Warp.WGReserved = copyNonNilInts(c.Warp.WGReserved)
 	cp.Scanner.Colos = copyNonNilStrings(c.Scanner.Colos)
 	cp.Scanner.ExcludeColos = copyNonNilStrings(c.Scanner.ExcludeColos)
 	cp.Scanner.PreferredColos = copyNonNilStrings(c.Scanner.PreferredColos)

@@ -84,6 +84,16 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 
 	transBonus := 0.0
 	switch warpCfg.TransportPref {
+	case "wg":
+		if ep.Transport == "wg" {
+			transBonus = 10.0
+		}
+	case "masque":
+		if ep.Transport == "h3" {
+			transBonus = 8.0
+		} else if ep.Transport == "h2" {
+			transBonus = 5.0
+		}
 	case "h3":
 		if ep.Transport == "h3" {
 			transBonus = 10.0
@@ -92,8 +102,8 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 		if ep.Transport == "h2" {
 			transBonus = 10.0
 		}
-	default:
-		if ep.Transport == "h3" {
+	default: // auto: WG + MASQUE compete cleanly; slight bonus for UDP protocols
+		if ep.Transport == "wg" || ep.Transport == "h3" {
 			transBonus = 3.0
 		}
 	}

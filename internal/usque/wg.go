@@ -1,0 +1,236 @@
+package usque
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+)
+
+const DefaultWARPWGPeerPubKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+// WGAccountConfig stores Cloudflare WARP WireGuard credentials compatible with sing-box.
+type WGAccountConfig struct {
+	ID            string `json:"id"`
+	Token         string `json:"token,omitempty"`
+	PrivateKey    string `json:"private_key"`
+	PeerPublicKey string `json:"peer_public_key"`
+	IPv4          string `json:"ipv4"`
+	IPv6          string `json:"ipv6"`
+	ClientID      string `json:"client_id,omitempty"`
+	Reserved      []int  `json:"reserved,omitempty"`
+	LicenseKey    string `json:"license_key,omitempty"`
+}
+
+func (a *WGAccountConfig) normalizeDefaults() {
+	if a.PeerPublicKey == "" {
+		a.PeerPublicKey = DefaultWARPWGPeerPubKey
+	}
+	if a.IPv4 == "" {
+		a.IPv4 = "172.16.0.2"
+	}
+	if len(a.Reserved) != 3 && a.ClientID != "" {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(a.ClientID)); err == nil && len(raw) == 3 {
+			a.Reserved = []int{int(raw[0]), int(raw[1]), int(raw[2])}
+		}
+	}
+}
+
+func (m *Manager) wgAccountPath() string {
+	snap := m.cfg.Snapshot()
+	if snap.Paths.WGAccount != "" {
+		return snap.Paths.WGAccount
+	}
+	return "/etc/warp-chain/wg-account.json"
+}
+
+func (m *Manager) warpscoutAccountPath() string {
+	snap := m.cfg.Snapshot()
+	return filepath.Join(snap.Paths.DataDir, "warpscout", "warpscout-account.json")
+}
+
+// LoadWGAccount loads the dedicated WG account JSON, or automatically imports the root WG account
+// from warpscout-account.json if present and persists it for future runs.
+func (m *Manager) LoadWGAccount() (*WGAccountConfig, error) {
+	p := m.wgAccountPath()
+	data, err := os.ReadFile(p)
+	if err == nil {
+		var acc WGAccountConfig
+		if jErr := json.Unmarshal(data, &acc); jErr == nil && acc.PrivateKey != "" {
+			acc.normalizeDefaults()
+			return &acc, nil
+		}
+	}
+
+	wsData, wsErr := os.ReadFile(m.warpscoutAccountPath())
+	if wsErr != nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, wsErr
+	}
+	var acc WGAccountConfig
+	if err := json.Unmarshal(wsData, &acc); err != nil {
+		return nil, err
+	}
+	if acc.PrivateKey == "" {
+		return nil, fmt.Errorf("warpscout account has no wireguard private_key")
+	}
+	acc.normalizeDefaults()
+	_ = m.SaveWGAccount(&acc)
+	return &acc, nil
+}
+
+func (m *Manager) SaveWGAccount(acc *WGAccountConfig) error {
+	if acc == nil {
+		return fmt.Errorf("nil wg account")
+	}
+	acc.normalizeDefaults()
+	p := m.wgAccountPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(acc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0600)
+}
+
+func (m *Manager) HasWGAccount() bool {
+	acc, err := m.LoadWGAccount()
+	if err != nil {
+		return false
+	}
+	return acc.PrivateKey != "" && acc.PeerPublicKey != ""
+}
+
+func (m *Manager) HasAnyAccount() bool {
+	return m.HasAccount() || m.HasWGAccount()
+}
+
+// RegisterWG ensures warpscout has registered a Cloudflare WARP WireGuard account
+// and saves it to wg-account.json.
+func (m *Manager) RegisterWG(ctx context.Context) (*WGAccountConfig, error) {
+	snap := m.cfg.Snapshot()
+	if acc, err := m.LoadWGAccount(); err == nil && acc.PrivateKey != "" {
+		return acc, nil
+	}
+	if _, err := os.Stat(snap.Paths.WarpscoutBin); err != nil {
+		return nil, fmt.Errorf("warpscout binary not found at %s: %w", snap.Paths.WarpscoutBin, err)
+	}
+	workDir := filepath.Join(snap.Paths.DataDir, "warpscout")
+	if err := os.MkdirAll(workDir, 0755); err != nil {
+		return nil, err
+	}
+
+	cmd := exec.CommandContext(ctx, snap.Paths.WarpscoutBin, "register")
+	cmd.Dir = workDir
+	if snap.Network.BootstrapProxy != "" {
+		cmd.Env = append(os.Environ(),
+			"HTTP_PROXY="+snap.Network.BootstrapProxy,
+			"HTTPS_PROXY="+snap.Network.BootstrapProxy,
+		)
+	}
+	m.bus.Infof("usque", "Running WARP WireGuard registration via warpscout register")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		m.bus.Errorf("usque", "WG register failed: %v (%s)", err, string(out))
+		return nil, fmt.Errorf("warpscout register failed: %w: %s", err, string(out))
+	}
+	return m.LoadWGAccount()
+}
+
+func formatCIDRAddr(addr, suffix string) string {
+	s := strings.TrimSpace(addr)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "/") {
+		return s
+	}
+	return s + suffix
+}
+
+// BuildWGSlotConfig constructs a minimal sing-box v1.14+ configuration that bridges
+// a local SOCKS5 port (127.0.0.1:<slotPort>) directly into a userspace WireGuard WARP endpoint.
+func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu int, reservedOverride []int) map[string]any {
+	acc.normalizeDefaults()
+	if mtu <= 0 {
+		mtu = 1280
+	}
+	port := ep.Port
+	if port <= 0 {
+		port = 2408
+	}
+
+	var addrs []string
+	if v4 := formatCIDRAddr(acc.IPv4, "/32"); v4 != "" {
+		addrs = append(addrs, v4)
+	}
+	if v6 := formatCIDRAddr(acc.IPv6, "/128"); v6 != "" {
+		addrs = append(addrs, v6)
+	}
+	if len(addrs) == 0 {
+		addrs = []string{"172.16.0.2/32"}
+	}
+
+	peer := map[string]any{
+		"address":                     strings.Trim(ep.IP, "[]"),
+		"port":                        port,
+		"public_key":                  acc.PeerPublicKey,
+		"allowed_ips":                 []string{"0.0.0.0/0", "::/0"},
+		"persistent_keepalive_interval": 25,
+	}
+	if len(reservedOverride) == 3 {
+		peer["reserved"] = reservedOverride
+	} else if len(acc.Reserved) == 3 {
+		peer["reserved"] = acc.Reserved
+	}
+
+	return map[string]any{
+		"log": map[string]any{
+			"level": "warn",
+		},
+		"dns": map[string]any{
+			"servers": []any{
+				map[string]any{
+					"type":   "udp",
+					"tag":    "dns-wg",
+					"server": "1.1.1.1",
+					"detour": "wg-out",
+				},
+			},
+			"final": "dns-wg",
+		},
+		"inbounds": []any{
+			map[string]any{
+				"type":        "socks",
+				"tag":         "slot-in",
+				"listen":      "127.0.0.1",
+				"listen_port": slotPort,
+			},
+		},
+		"endpoints": []any{
+			map[string]any{
+				"type":        "wireguard",
+				"tag":         "wg-out",
+				"system":      false,
+				"mtu":         mtu,
+				"address":     addrs,
+				"private_key": acc.PrivateKey,
+				"peers":       []any{peer},
+			},
+		},
+		"route": map[string]any{
+			"default_domain_resolver": "dns-wg",
+			"final":                   "wg-out",
+		},
+	}
+}

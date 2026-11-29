@@ -47,6 +47,7 @@ type SlotInfo struct {
 	Index      int             `json:"index"` // 1..3
 	Tag        string          `json:"tag"`   // warp-slot-1..3
 	Port       int             `json:"port"`  // 10801..10803
+	Engine     string          `json:"engine"` // usque | sing-box-wg
 	State      SlotState       `json:"state"`
 	Role       string          `json:"role"` // primary | standby | idle
 	Endpoint   *store.Endpoint `json:"endpoint,omitempty"`
@@ -235,13 +236,28 @@ func (m *Manager) pickFreeSlotLocked() int {
 	return 1
 }
 
-// StartSlot writes a slot-specific config and launches usque socks on 127.0.0.1:<slotPort>.
+// StartSlot writes a slot-specific config and launches either sing-box WireGuard (for wg)
+// or usque SOCKS5 (for h3/h2) on 127.0.0.1:<slotPort>.
 func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint, role string) (*SlotInfo, error) {
-	acc, err := m.LoadAccount()
-	if err != nil {
-		return nil, fmt.Errorf("load usque account: %w", err)
-	}
 	snap := m.cfg.Snapshot()
+	var acc *AccountConfig
+	var wgAcc *WGAccountConfig
+	var err error
+
+	if ep.Transport == "wg" {
+		wgAcc, err = m.LoadWGAccount()
+		if err != nil {
+			return nil, fmt.Errorf("load wg account: %w", err)
+		}
+		if _, statErr := os.Stat(snap.Paths.SingboxBin); statErr != nil {
+			return nil, fmt.Errorf("sing-box binary not found at %s: %w", snap.Paths.SingboxBin, statErr)
+		}
+	} else {
+		acc, err = m.LoadAccount()
+		if err != nil {
+			return nil, fmt.Errorf("load usque account: %w", err)
+		}
+	}
 
 	m.mu.Lock()
 	sl, ok := m.slots[slotIdx]
@@ -251,74 +267,107 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 	}
 	m.stopSlotLocked(slotIdx)
 
-	slotAcc := *acc
-	if ep.Transport == "h2" {
-		if ep.IPVersion == 6 {
-			slotAcc.EndpointH2V6 = ep.IP
-		} else {
-			slotAcc.EndpointH2V4 = ep.IP
-		}
-	} else {
-		if ep.IPVersion == 6 {
-			slotAcc.EndpointV6 = ep.IP
-		} else {
-			slotAcc.EndpointV4 = ep.IP
-		}
-	}
-
 	if err := os.MkdirAll(filepath.Dir(sl.info.ConfigPath), 0755); err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
-	cfgBytes, err := json.MarshalIndent(slotAcc, "", "  ")
-	if err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	if err := os.WriteFile(sl.info.ConfigPath, cfgBytes, 0600); err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
 
-	sni := ep.SNI
-	if sni == "" {
-		sni = snap.Warp.DefaultSNI
-	}
+	var binPath string
+	var args []string
+	var engineName string
+	var cfgPath string
 	port := ep.Port
-	if port <= 0 {
-		port = 443
-	}
-	mtu := snap.Warp.MTU
-	if mtu <= 0 {
-		mtu = 1280
-	}
-	udpTimeout := snap.Warp.UDPTimeoutSec
-	if udpTimeout <= 0 {
-		udpTimeout = 120
-	}
+	sni := ep.SNI
 
-	args := []string{
-		"-c", sl.info.ConfigPath,
-		"socks",
-		"-b", "127.0.0.1",
-		"-p", strconv.Itoa(sl.info.Port),
-		"-P", strconv.Itoa(port),
-		"-s", sni,
-		"-m", strconv.Itoa(mtu),
-		"-d", "1.1.1.1",
-		"-d", "1.0.0.1",
-		"--always-reconnect",
-		"--udp-timeout", fmt.Sprintf("%ds", udpTimeout),
-	}
-	if ep.Transport == "h2" {
-		args = append(args, "--http2")
-	}
-	if ep.IPVersion == 6 {
-		args = append(args, "-6")
+	if ep.Transport == "wg" {
+		engineName = "sing-box-wg"
+		binPath = snap.Paths.SingboxBin
+		cfgPath = filepath.Join(snap.Paths.DataDir, "runtime", fmt.Sprintf("wg-slot-%d.json", slotIdx))
+		if port <= 0 {
+			port = 2408
+		}
+		mtu := snap.Warp.WGMTU
+		if mtu <= 0 {
+			mtu = 1280
+		}
+		doc := BuildWGSlotConfig(sl.info.Port, ep, *wgAcc, mtu, snap.Warp.WGReserved)
+		cfgBytes, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if err := os.WriteFile(cfgPath, cfgBytes, 0600); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		args = []string{"run", "-c", cfgPath}
+	} else {
+		engineName = "usque"
+		binPath = snap.Paths.UsqueBin
+		cfgPath = sl.info.ConfigPath
+
+		slotAcc := *acc
+		if ep.Transport == "h2" {
+			if ep.IPVersion == 6 {
+				slotAcc.EndpointH2V6 = ep.IP
+			} else {
+				slotAcc.EndpointH2V4 = ep.IP
+			}
+		} else {
+			if ep.IPVersion == 6 {
+				slotAcc.EndpointV6 = ep.IP
+			} else {
+				slotAcc.EndpointV4 = ep.IP
+			}
+		}
+		cfgBytes, err := json.MarshalIndent(slotAcc, "", "  ")
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if err := os.WriteFile(cfgPath, cfgBytes, 0600); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+
+		if sni == "" {
+			sni = snap.Warp.DefaultSNI
+		}
+		if port <= 0 {
+			port = 443
+		}
+		mtu := snap.Warp.MTU
+		if mtu <= 0 {
+			mtu = 1280
+		}
+		udpTimeout := snap.Warp.UDPTimeoutSec
+		if udpTimeout <= 0 {
+			udpTimeout = 120
+		}
+
+		args = []string{
+			"-c", cfgPath,
+			"socks",
+			"-b", "127.0.0.1",
+			"-p", strconv.Itoa(sl.info.Port),
+			"-P", strconv.Itoa(port),
+			"-s", sni,
+			"-m", strconv.Itoa(mtu),
+			"-d", "1.1.1.1",
+			"-d", "1.0.0.1",
+			"--always-reconnect",
+			"--udp-timeout", fmt.Sprintf("%ds", udpTimeout),
+		}
+		if ep.Transport == "h2" {
+			args = append(args, "--http2")
+		}
+		if ep.IPVersion == 6 {
+			args = append(args, "-6")
+		}
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, snap.Paths.UsqueBin, args...)
+	cmd := exec.CommandContext(runCtx, binPath, args...)
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 
@@ -327,13 +376,14 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 		sl.info.State = SlotUnhealthy
 		sl.info.LastError = err.Error()
 		m.mu.Unlock()
-		return nil, fmt.Errorf("start usque slot %d: %w", slotIdx, err)
+		return nil, fmt.Errorf("start %s slot %d: %w", engineName, slotIdx, err)
 	}
 
 	epCopy := ep
 	sl.cmd = cmd
 	sl.cancel = cancel
 	sl.done = make(chan struct{})
+	sl.info.Engine = engineName
 	sl.info.State = SlotStarting
 	sl.info.Role = role
 	sl.info.Endpoint = &epCopy
@@ -351,8 +401,8 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 	doneCh := sl.done
 	m.mu.Unlock()
 
-	m.bus.Infof("usque", "Started %s (pid=%d, 127.0.0.1:%d -> %s:%d %s sni=%s)",
-		sl.info.Tag, cmd.Process.Pid, slotPort, ep.IP, port, ep.Transport, sni)
+	m.bus.Infof("usque", "Started %s [%s] (pid=%d, 127.0.0.1:%d -> %s:%d %s)",
+		sl.info.Tag, engineName, cmd.Process.Pid, slotPort, ep.IP, port, ep.Transport)
 
 	go m.pipeLogs(sl.info.Tag, stdout)
 	go m.pipeLogs(sl.info.Tag, stderr)

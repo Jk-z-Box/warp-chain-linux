@@ -25,6 +25,17 @@ var OfficialMASQUEPorts = []int{443, 500, 1701, 2408, 4443, 4500, 8095, 8443}
 // OfficialMASQUEH2Ports lists TCP ports observed answering MASQUE HTTP/2.
 var OfficialMASQUEH2Ports = []int{443, 4443, 8443, 8095, 1701, 500, 4500}
 
+// OfficialWGPorts lists standard Cloudflare WARP WireGuard UDP ports.
+var OfficialWGPorts = []int{
+	2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
+	903, 908, 928, 934, 939, 942, 945, 955, 987, 1002, 1010, 1070,
+	1180, 1387, 1843, 2371, 2506, 3138, 3476, 3854, 4177, 4233, 5279,
+	7103, 7152, 7281, 7559, 8319, 8742, 8854, 8886,
+}
+
+// CoreWGPorts lists primary curated WireGuard UDP ports for lightweight seeding.
+var CoreWGPorts = []int{2408, 500, 1701, 4500}
+
 // UsqueAppPresetDomains lists the 9 curated regional IPv6 preset domains from GeorgeXie2333/usque-app.
 var UsqueAppPresetDomains = []string{
 	"us.v6.free.orangesky.dev",
@@ -38,11 +49,68 @@ var UsqueAppPresetDomains = []string{
 	"fi.v6.zt.orangesky.dev",
 }
 
-// IsValidMASQUEEndpoint enforces the canonical usque-app endpoint rules:
-// On Cloudflare MASQUE blocks (162.159.197-199.x and 2606:4700:102-104::),
-// .1 / ::1 hosts serve regular HTTPS certificates on TCP and cannot do MASQUE H2;
-// H3 only answers on .1/.2 (and ::1/::2).
-func IsValidMASQUEEndpoint(addr netip.Addr, transport string) bool {
+// IsCloudflareMASQUEAddr identifies official Cloudflare MASQUE subnets.
+func IsCloudflareMASQUEAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.Is4() {
+		o := addr.As4()
+		return o[0] == 162 && o[1] == 159 && (o[2] == 197 || o[2] == 198 || o[2] == 199)
+	}
+	if addr.Is6() {
+		s := addr.As16()
+		return s[0] == 0x26 && s[1] == 0x06 && s[2] == 0x47 && s[3] == 0x00 &&
+			s[4] == 0x01 && (s[5] == 0x02 || s[5] == 0x03 || s[5] == 0x04)
+	}
+	return false
+}
+
+// IsCloudflareWGAddr identifies official Cloudflare WARP WireGuard subnets.
+func IsCloudflareWGAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.Is4() {
+		o := addr.As4()
+		if o[0] == 162 && o[1] == 159 && (o[2] == 192 || o[2] == 193 || o[2] == 195) {
+			return true
+		}
+		if o[0] == 188 && o[1] == 114 && (o[2] == 96 || o[2] == 97 || o[2] == 98 || o[2] == 99) {
+			return true
+		}
+		return false
+	}
+	if addr.Is6() {
+		s := addr.As16()
+		return s[0] == 0x26 && s[1] == 0x06 && s[2] == 0x47 && s[3] == 0x00 &&
+			s[4] == 0x00 && (s[5] == 0xd0 || s[5] == 0xd1)
+	}
+	return false
+}
+
+// IsValidEndpoint validates whether an IP is compatible with a transport ("wg" | "h3" | "h2").
+func IsValidEndpoint(addr netip.Addr, transport string) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if transport == "wg" {
+		if IsCloudflareMASQUEAddr(addr) {
+			return false
+		}
+		if addr.Is4() && IsCloudflareWGAddr(addr) {
+			o := addr.As4()
+			if o[3] == 0 || o[3] == 255 {
+				return false
+			}
+		}
+		return true
+	}
+
+	// MASQUE rules: never match WireGuard-only subnets; enforce .1/::1 rules
+	if IsCloudflareWGAddr(addr) {
+		return false
+	}
 	if addr.Is4() {
 		o := addr.As4()
 		if o[0] == 162 && o[1] == 159 && (o[2] == 197 || o[2] == 198 || o[2] == 199) {
@@ -57,7 +125,6 @@ func IsValidMASQUEEndpoint(addr netip.Addr, transport string) bool {
 	}
 	if addr.Is6() {
 		s := addr.As16()
-		// 2606:4700:0102..0104::
 		if s[0] == 0x26 && s[1] == 0x06 && s[2] == 0x47 && s[3] == 0x00 &&
 			s[4] == 0x01 && (s[5] == 0x02 || s[5] == 0x03 || s[5] == 0x04) {
 			isHost1 := true
@@ -82,6 +149,11 @@ func IsValidMASQUEEndpoint(addr netip.Addr, transport string) bool {
 		return true
 	}
 	return false
+}
+
+// IsValidMASQUEEndpoint preserves compatibility for existing MASQUE validation callers.
+func IsValidMASQUEEndpoint(addr netip.Addr, transport string) bool {
+	return IsValidEndpoint(addr, transport)
 }
 
 // NewHTTPClient creates an HTTP client that routes through active WARP SOCKS5 if available,
@@ -168,7 +240,11 @@ func SyncSources(ctx context.Context, st *store.Store, cfg config.ConfigData, ac
 			continue
 		}
 
-		eps := ParseEndpointPool(payload, cfg.Warp.DefaultSNI, src.ID, 256)
+		maxPerCIDR := 256
+		if strings.Contains(strings.ToLower(src.Name), "wireguard") {
+			maxPerCIDR = 12
+		}
+		eps := ParseEndpointPool(payload, cfg.Warp.DefaultSNI, src.ID, maxPerCIDR)
 		count := 0
 		for i := range eps {
 			if cfg.Warp.IPMode == "ipv4" && eps[i].IPVersion == 6 {
@@ -208,7 +284,7 @@ func resolvePresetDomains(ctx context.Context, content string) string {
 }
 
 // ParseEndpointPool parses JSON arrays/objects (such as ircfspace/endpoint ip.json/v2.json),
-// or plain text lines of ip, ip:port, [ipv6]:port, or CIDR blocks into MASQUE candidate entries.
+// or plain text lines of ip, ip:port, [ipv6]:port, or CIDR blocks into MASQUE & WireGuard candidates.
 func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR int) []store.Endpoint {
 	if defaultSNI == "" {
 		defaultSNI = "consumer-masque.cloudflareclient.com"
@@ -249,7 +325,7 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 		if err != nil {
 			return
 		}
-		if !IsValidMASQUEEndpoint(addr, transport) {
+		if !IsValidEndpoint(addr, transport) {
 			return
 		}
 		ver := 4
@@ -257,9 +333,17 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 			ver = 6
 		}
 		if port <= 0 {
-			port = 443
+			if transport == "wg" {
+				port = 2408
+			} else {
+				port = 443
+			}
 		}
-		key := fmt.Sprintf("%s|%d|%s|%s", addr.String(), port, transport, defaultSNI)
+		sni := defaultSNI
+		if transport == "wg" {
+			sni = ""
+		}
+		key := fmt.Sprintf("%s|%d|%s|%s", addr.String(), port, transport, sni)
 		if seen[key] {
 			return
 		}
@@ -269,7 +353,7 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 			Port:      port,
 			IPVersion: ver,
 			Transport: transport,
-			SNI:       defaultSNI,
+			SNI:       sni,
 			CheckTier: "FULL",
 			Status:    "candidate",
 			SourceID:  sourceID,
@@ -287,10 +371,21 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 			if err != nil {
 				continue
 			}
-			ips := sampleCIDR(prefix, maxPerCIDR)
+			isWGCIDR := IsCloudflareWGAddr(prefix.Addr())
+			capSample := maxPerCIDR
+			if isWGCIDR && capSample > 16 {
+				capSample = 16
+			}
+			ips := sampleCIDR(prefix, capSample)
 			for _, ip := range ips {
+				if isWGCIDR || IsCloudflareWGAddr(ip) {
+					for _, p := range CoreWGPorts {
+						addEP(ip.String(), p, "wg")
+					}
+					continue
+				}
 				addEP(ip.String(), 443, "h2")
-				if IsValidMASQUEEndpoint(ip, "h3") {
+				if IsValidEndpoint(ip, "h3") {
 					for _, p := range OfficialMASQUEPorts {
 						addEP(ip.String(), p, "h3")
 					}
@@ -301,23 +396,41 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 		// ip:port or [ipv6]:port
 		if host, portStr, err := net.SplitHostPort(tok); err == nil {
 			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
-				if ip := net.ParseIP(host); ip != nil {
-					if p == 2408 {
-						addEP(ip.String(), 443, "h3")
-						addEP(ip.String(), 2408, "h3")
-						addEP(ip.String(), 443, "h2")
+				if addr, pErr := netip.ParseAddr(strings.Trim(host, "[]")); pErr == nil {
+					if IsCloudflareWGAddr(addr) {
+						addEP(addr.String(), p, "wg")
+					} else if IsCloudflareMASQUEAddr(addr) {
+						if p == 2408 {
+							addEP(addr.String(), 443, "h3")
+							addEP(addr.String(), 2408, "h3")
+							addEP(addr.String(), 443, "h2")
+						} else {
+							addEP(addr.String(), p, "h3")
+							addEP(addr.String(), p, "h2")
+						}
 					} else {
-						addEP(ip.String(), p, "h3")
-						addEP(ip.String(), p, "h2")
+						addEP(addr.String(), p, "wg")
+						addEP(addr.String(), p, "h3")
+						addEP(addr.String(), p, "h2")
 					}
 					continue
 				}
 			}
 		}
 		// Bare IP
-		if ip := net.ParseIP(strings.Trim(tok, "[]")); ip != nil {
-			addEP(ip.String(), 443, "h3")
-			addEP(ip.String(), 443, "h2")
+		if addr, pErr := netip.ParseAddr(strings.Trim(tok, "[]")); pErr == nil {
+			if IsCloudflareWGAddr(addr) {
+				for _, p := range CoreWGPorts {
+					addEP(addr.String(), p, "wg")
+				}
+			} else if IsCloudflareMASQUEAddr(addr) {
+				addEP(addr.String(), 443, "h3")
+				addEP(addr.String(), 443, "h2")
+			} else {
+				addEP(addr.String(), 2408, "wg")
+				addEP(addr.String(), 443, "h3")
+				addEP(addr.String(), 443, "h2")
+			}
 		}
 	}
 	return out

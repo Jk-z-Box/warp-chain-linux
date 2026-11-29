@@ -49,7 +49,7 @@ type warpscoutEndpoint struct {
 }
 
 type WarpscoutOptions struct {
-	Proto          string // masque | masque-h2
+	Proto          string // wg | masque | masque-h2
 	SNI            string
 	IPv6           bool
 	WithSpeed      bool
@@ -135,13 +135,15 @@ func RunWarpscoutScanWithOpts(
 	if _, err := os.Stat(cfg.Paths.WarpscoutBin); err != nil {
 		return fmt.Errorf("warpscout binary not found at %s: %w", cfg.Paths.WarpscoutBin, err)
 	}
-	sni := opts.SNI
-	if sni == "" {
-		sni = cfg.Warp.DefaultSNI
-	}
 	proto := opts.Proto
 	if proto == "" {
 		proto = "masque-h2"
+	}
+	sni := opts.SNI
+	if proto == "wg" {
+		sni = ""
+	} else if sni == "" {
+		sni = cfg.Warp.DefaultSNI
 	}
 
 	workDir := filepath.Join(cfg.Paths.DataDir, "warpscout")
@@ -164,7 +166,10 @@ func RunWarpscoutScanWithOpts(
 		}
 	}
 
-	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "5", "-stream-json", "-no-report", "-masque-sni", sni}
+	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "5", "-stream-json", "-no-report"}
+	if proto != "wg" && sni != "" {
+		args = append(args, "-masque-sni", sni)
+	}
 	if opts.IPv6 {
 		args = append(args, "-6")
 	}
@@ -186,7 +191,7 @@ func RunWarpscoutScanWithOpts(
 	if opts.SamplePerNet > 0 {
 		args = append(args, "-n", strconv.Itoa(opts.SamplePerNet))
 	}
-	if opts.MasqueAttempts > 0 {
+	if opts.MasqueAttempts > 0 && proto != "wg" {
 		args = append(args, "-masque-attempts", strconv.Itoa(opts.MasqueAttempts))
 	}
 
@@ -216,8 +221,11 @@ func RunWarpscoutScanWithOpts(
 	}()
 
 	transport := "h3"
-	if proto == "masque-h2" {
+	switch proto {
+	case "masque-h2":
 		transport = "h2"
+	case "wg":
+		transport = "wg"
 	}
 
 	sc := bufio.NewScanner(stdout)
@@ -252,7 +260,7 @@ func RunWarpscoutScan(
 	ctx context.Context,
 	cfg config.ConfigData,
 	bus *logbus.Bus,
-	proto string, // masque | masque-h2
+	proto string, // wg | masque | masque-h2
 	sni string,
 	ipv6 bool,
 	withSpeed bool,
@@ -267,6 +275,11 @@ func RunWarpscoutScan(
 	if timeoutSec > 8 {
 		timeoutSec = 8
 	}
+	samplePerNet := 0
+	if proto == "wg" {
+		samplePerNet = 3
+		sni = ""
+	}
 	return RunWarpscoutScanWithOpts(ctx, cfg, bus, WarpscoutOptions{
 		Proto:          proto,
 		SNI:            sni,
@@ -275,6 +288,7 @@ func RunWarpscoutScan(
 		Target:         customTarget,
 		TunnelJobs:     cfg.Scanner.ScanProbeConcurrency,
 		TimeoutSec:     timeoutSec,
+		SamplePerNet:   samplePerNet,
 		MasqueAttempts: 2,
 	}, onProgress, onResult)
 }
@@ -456,9 +470,21 @@ func ProbeEndpointByMode(
 
 	switch mode {
 	case "tcp":
+		if ep.Transport == "wg" {
+			if _, statErr := os.Stat(cfg.Paths.WarpscoutBin); statErr == nil {
+				return probeViaWarpscout(ctx, cfg, ep)
+			}
+			return 0, "", "", "", 100, fmt.Errorf("warpscout unavailable for wg %s:%d probe", ep.IP, ep.Port)
+		}
 		r, pErr := ProbeTCP1RTT(ctx, ep.IP, ep.Port, timeout)
 		return r, ep.Colo, "", ep.SeenAs, 0, pErr
 	case "tls_mtls":
+		if ep.Transport == "wg" {
+			if _, statErr := os.Stat(cfg.Paths.WarpscoutBin); statErr == nil {
+				return probeViaWarpscout(ctx, cfg, ep)
+			}
+			return 0, "", "", "", 100, fmt.Errorf("warpscout unavailable for wg %s:%d probe", ep.IP, ep.Port)
+		}
 		if ep.Transport == "h2" {
 			sni := ep.SNI
 			if sni == "" {
@@ -469,36 +495,9 @@ func ProbeEndpointByMode(
 		}
 		r, pErr := ProbeTCP1RTT(ctx, ep.IP, ep.Port, timeout)
 		return r, ep.Colo, "", ep.SeenAs, 0, pErr
-	default: // "masque_tunnel"
+	default: // "masque_tunnel" (also supports wg via warpscout -p wg)
 		if _, statErr := os.Stat(cfg.Paths.WarpscoutBin); statErr == nil {
-			proto := "masque-h2"
-			if ep.Transport == "h3" {
-				proto = "masque"
-			}
-			pCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-			defer cancel()
-			var matched *store.Endpoint
-			var mu sync.Mutex
-			_ = RunWarpscoutScanWithOpts(pCtx, cfg, nil, WarpscoutOptions{
-				Proto:      proto,
-				SNI:        ep.SNI,
-				IPv6:       ep.IPVersion == 6,
-				Target:     ep.IP,
-				Port:       ep.Port,
-				TunnelJobs: 1,
-				TimeoutSec: 3,
-			}, nil, func(res store.Endpoint) {
-				mu.Lock()
-				if res.IP == ep.IP && (res.Port == ep.Port || ep.Port == 0) && res.TunRTTMs > 0 {
-					cp := res
-					matched = &cp
-				}
-				mu.Unlock()
-			})
-			if matched != nil {
-				return matched.TunRTTMs, matched.Colo, "", matched.SeenAs, matched.LossPct, nil
-			}
-			return 0, "", "", "", 100, fmt.Errorf("masque_tunnel probe returned no healthy tunnel for %s:%d", ep.IP, ep.Port)
+			return probeViaWarpscout(ctx, cfg, ep)
 		}
 		// Fallback if warpscout binary is unavailable in test environments
 		if ep.Transport == "h2" {
@@ -507,6 +506,41 @@ func ProbeEndpointByMode(
 		}
 		return 0, "", "", "", 100, fmt.Errorf("warpscout unavailable for %s:%d probe", ep.IP, ep.Port)
 	}
+}
+
+func probeViaWarpscout(ctx context.Context, cfg config.ConfigData, ep store.Endpoint) (rttMs float64, colo, exitIP, loc string, lossPct float64, err error) {
+	proto := "masque-h2"
+	probeSNI := ep.SNI
+	if ep.Transport == "h3" {
+		proto = "masque"
+	} else if ep.Transport == "wg" {
+		proto = "wg"
+		probeSNI = ""
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	var matched *store.Endpoint
+	var mu sync.Mutex
+	_ = RunWarpscoutScanWithOpts(pCtx, cfg, nil, WarpscoutOptions{
+		Proto:      proto,
+		SNI:        probeSNI,
+		IPv6:       ep.IPVersion == 6,
+		Target:     ep.IP,
+		Port:       ep.Port,
+		TunnelJobs: 1,
+		TimeoutSec: 3,
+	}, nil, func(res store.Endpoint) {
+		mu.Lock()
+		if res.IP == ep.IP && (res.Port == ep.Port || ep.Port == 0) && res.TunRTTMs > 0 {
+			cp := res
+			matched = &cp
+		}
+		mu.Unlock()
+	})
+	if matched != nil {
+		return matched.TunRTTMs, matched.Colo, "", matched.SeenAs, matched.LossPct, nil
+	}
+	return 0, "", "", "", 100, fmt.Errorf("%s probe returned no healthy tunnel for %s:%d", proto, ep.IP, ep.Port)
 }
 
 // MeasureSpeedThroughSocks downloads a small payload (default 2MB) through the WARP SOCKS5 port.

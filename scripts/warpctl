@@ -77,7 +77,7 @@ cmd_status() {
 
   if [[ -f "$STATE_FILE" ]]; then
     printf "  当前版本   : %s\n" "$(jq -r '.version // "-"' "$STATE_FILE")"
-    printf "  WARP 注册  : %s\n" "$(jq -r '.warp_registered' "$STATE_FILE")"
+    printf "  WARP 注册  : MASQUE=%s | WG=%s\n" "$(jq -r '.warp_registered' "$STATE_FILE")" "$(jq -r '.wg_registered // false' "$STATE_FILE")"
     printf "  sing-box   : running=%s (pid=%s)\n" \
       "$(jq -r '.singbox.running' "$STATE_FILE")" \
       "$(jq -r '.singbox.pid' "$STATE_FILE")"
@@ -176,7 +176,7 @@ cmd_config() {
   echo "1) 修改 Web 端口"
   echo "2) 重置 Web 登录密码"
   echo "3) 设置/清除 CLI 密码"
-  echo "4) 修改传输偏好 (auto/h3/h2) 与 IP栈 (auto/ipv4/ipv6/dual)"
+  echo "4) 修改传输偏好 (auto/wg/masque/h3/h2) 与 IP栈 (auto/ipv4/ipv6/dual)"
   echo "5) 修改 GitHub 加速镜像"
   echo "6) 直接编辑 config.json (${EDITOR:-nano})"
   read -r -p "请选择 [1-6]: " c
@@ -203,7 +203,7 @@ cmd_config() {
       green "CLI 密码已更新"
       ;;
     4)
-      read -r -p "传输偏好 (auto/h3/h2): " tp
+      read -r -p "传输偏好 (auto/wg/masque/h3/h2): " tp
       read -r -p "IP 栈模式 (auto/ipv4/ipv6/dual): " ipm
       tmp="$(mktemp)"
       jq --arg tp "$tp" --arg ipm "$ipm" '.warp.transport_pref=$tp | .warp.ip_mode=$ipm' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"

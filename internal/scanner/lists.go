@@ -321,7 +321,7 @@ func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {
 				if wasActive && needFailover == nil {
 					cp := ep
 					needFailover = &cp
-					failoverReason = fmt.Sprintf("incompatible with ip_mode=%s", snap.Warp.IPMode)
+					failoverReason = fmt.Sprintf("incompatible with ip_mode=%s / transport_pref=%s", snap.Warp.IPMode, snap.Warp.TransportPref)
 				}
 			}
 		}
@@ -406,7 +406,7 @@ func (m *Monitor) runPostPoolSpeedTest(ctx context.Context) {
 		}
 		cands := m.ensureSingleIPCandidate(entry, snap)
 		for _, ep := range cands {
-			if ep.Port != 443 {
+			if ep.Port != 443 && ep.Port != 2408 {
 				continue
 			}
 			k := endpointKey(ep)
@@ -500,7 +500,7 @@ func (m *Monitor) runPostPoolSpeedTest(ctx context.Context) {
 func (m *Monitor) runBlacklistSpeedTestCycle(ctx context.Context) {
 	snap := m.cfg.Snapshot()
 	bs := snap.Scanner.BlacklistSpeedTest
-	if !bs.Enabled || len(snap.Scanner.IPBlacklist) == 0 || !m.usque.HasAccount() {
+	if !bs.Enabled || len(snap.Scanner.IPBlacklist) == 0 || !m.usque.HasAnyAccount() {
 		return
 	}
 
@@ -525,7 +525,7 @@ func (m *Monitor) runBlacklistSpeedTestCycle(ctx context.Context) {
 		cands := m.ensureSingleIPCandidate(entry, snap)
 		var target *store.Endpoint
 		for i := range cands {
-			if cands[i].Port == 443 && m.allowsEndpointIgnoreBlacklist(cands[i], snap) {
+			if (cands[i].Port == 443 || cands[i].Port == 2408) && m.allowsEndpointIgnoreBlacklist(cands[i], snap) {
 				target = &cands[i]
 				break
 			}

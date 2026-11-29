@@ -58,6 +58,7 @@ type RuntimeState struct {
 	Pool           PoolStats        `json:"pool"`
 	Scan           ScanProgress     `json:"scan"`
 	WARPRegistered bool             `json:"warp_registered"`
+	WGRegistered   bool             `json:"wg_registered"`
 	ExitIP         string           `json:"exit_ip"`
 	ExitCountry    string           `json:"exit_country"`
 	Colo           string           `json:"colo"`
@@ -174,14 +175,25 @@ func (m *Monitor) emitEvent(ev map[string]any) {
 	m.evMu.Unlock()
 }
 
+func (m *Monitor) canUseTransport(transport string) bool {
+	if transport == "wg" {
+		return m.usque.HasWGAccount()
+	}
+	return m.usque.HasAccount()
+}
+
 func (m *Monitor) allowsEndpointIgnoreBlacklist(ep store.Endpoint, snap config.ConfigData) bool {
 	switch snap.Warp.IPMode {
 	case "ipv4":
-		return ep.IPVersion == 4
+		if ep.IPVersion != 4 {
+			return false
+		}
 	case "ipv6":
-		return ep.IPVersion == 6
+		if ep.IPVersion != 6 {
+			return false
+		}
 	case "dual":
-		return true
+		// all IP versions allowed
 	default: // auto
 		hasV4, hasV6 := m.stackFlags()
 		if ep.IPVersion == 6 && !hasV6 {
@@ -190,6 +202,18 @@ func (m *Monitor) allowsEndpointIgnoreBlacklist(ep store.Endpoint, snap config.C
 		if ep.IPVersion == 4 && !hasV4 {
 			return false
 		}
+	}
+
+	switch snap.Warp.TransportPref {
+	case "wg":
+		return ep.Transport == "wg"
+	case "masque":
+		return ep.Transport == "h3" || ep.Transport == "h2"
+	case "h3":
+		return ep.Transport == "h3"
+	case "h2":
+		return ep.Transport == "h2"
+	default: // auto: all supported transports (wg, h3, h2) compete
 		return true
 	}
 }
@@ -223,7 +247,7 @@ func (m *Monitor) Stop() {
 
 func (m *Monitor) loop(ctx context.Context) {
 	m.reconcileListsWithStore(ctx)
-	if m.usque.HasAccount() {
+	if m.usque.HasAnyAccount() {
 		if err := m.BootstrapInitialTunnel(ctx); err != nil {
 			m.bus.Warnf("scanner", "Initial tunnel bootstrap deferred: %v", err)
 		}
@@ -239,7 +263,7 @@ func (m *Monitor) loop(ctx context.Context) {
 			return
 		case now := <-tick.C:
 			snap := m.cfg.Snapshot()
-			hasAcc := m.usque.HasAccount()
+			hasAcc := m.usque.HasAnyAccount()
 			if hasAcc && m.usque.PrimaryInfo() == nil {
 				_ = m.BootstrapInitialTunnel(ctx)
 			}
@@ -323,23 +347,25 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 	snap := m.cfg.Snapshot()
 	var filtered []store.Endpoint
 	for _, ep := range eps {
-		if !m.allowsEndpoint(ep, snap) || ep.Status == "cooldown" {
+		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" {
 			continue
 		}
-		if !IsValidMASQUEEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
+		if !IsValidEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
 			continue
 		}
 		filtered = append(filtered, ep)
 	}
 	if len(filtered) == 0 {
-		return fmt.Errorf("no compatible endpoints for host IP stack")
+		return fmt.Errorf("no compatible endpoints for host IP stack / transport_pref / registered accounts")
 	}
 
 	var primary *store.Endpoint
 	var standby *store.Endpoint
 	for i := range filtered {
 		ep := filtered[i]
-		if primary == nil && (ep.InPool || ep.TunRTTMs > 0 || (ep.Port == 443 && ep.Transport == "h3" && (ep.IP == "162.159.198.2" || ep.IP == "162.159.198.1" || ep.IP == "2606:4700:103::2"))) {
+		if primary == nil && (ep.InPool || ep.TunRTTMs > 0 ||
+			(ep.Port == 443 && ep.Transport == "h3" && (ep.IP == "162.159.198.2" || ep.IP == "162.159.198.1" || ep.IP == "2606:4700:103::2")) ||
+			(ep.Port == 2408 && ep.Transport == "wg")) {
 			cp := ep
 			primary = &cp
 			break
@@ -356,7 +382,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 			if filtered[i].ID == primary.ID {
 				continue
 			}
-			if filtered[i].TunRTTMs <= 0 && filtered[i].Transport != "h3" && tried < 3 {
+			if filtered[i].TunRTTMs <= 0 && filtered[i].Transport != "h3" && filtered[i].Transport != "wg" && tried < 3 {
 				continue
 			}
 			tried++
@@ -377,7 +403,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 
 	for i := range filtered {
 		ep := filtered[i]
-		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.TunRTTMs > 0 || (ep.Transport == "h3" && ep.Port == 443)) {
+		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.TunRTTMs > 0 || (ep.Transport == "h3" && ep.Port == 443) || (ep.Transport == "wg" && ep.Port == 2408)) {
 			cp := ep
 			standby = &cp
 			break
@@ -577,7 +603,7 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 	var bestCandidate *store.Endpoint
 	for i := range poolEps {
 		ep := poolEps[i]
-		if !m.allowsEndpoint(ep, snap) || ep.Status == "cooldown" || ep.TunRTTMs <= 0 {
+		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" || ep.TunRTTMs <= 0 {
 			continue
 		}
 		if primary != nil && primary.Endpoint != nil && ep.ID == primary.Endpoint.ID {
@@ -822,7 +848,7 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 			if ctx.Err() != nil || tried >= 6 {
 				break
 			}
-			if ep.ID == failed.ID || ep.Status != targetStatus || !m.allowsEndpoint(ep, snap) {
+			if ep.ID == failed.ID || ep.Status != targetStatus || !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) {
 				continue
 			}
 			tried++
@@ -838,12 +864,12 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 	}
 	var verified, unverified []store.Endpoint
 	for _, ep := range eps {
-		if ep.ID == failed.ID || !m.allowsEndpoint(ep, snap) || !IsValidMASQUEEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
+		if ep.ID == failed.ID || !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || !IsValidEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
 			continue
 		}
 		if ep.TunRTTMs > 0 {
 			verified = append(verified, ep)
-		} else if ep.Transport == "h3" && ep.Port == 443 {
+		} else if (ep.Transport == "h3" && ep.Port == 443) || (ep.Transport == "wg" && ep.Port == 2408) {
 			unverified = append(unverified, ep)
 		}
 	}
@@ -943,7 +969,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 
 	// Prepare eligible H2 candidates with RandomIPs + MaxCandidates (never including cooldown/blacklist)
 	var h2Sorted []store.Endpoint
-	if ctx.Err() == nil && snap.Warp.TransportPref != "h3" {
+	if ctx.Err() == nil && snap.Warp.TransportPref != "h3" && snap.Warp.TransportPref != "wg" {
 		allH2, err := m.store.ListEndpoints("candidate", "h2", 2000)
 		if err == nil && len(allH2) > 0 {
 			var eligible []store.Endpoint
@@ -1036,11 +1062,18 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	}
 
 	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil && ctx.Err() == nil {
-		protos := []string{"masque", "masque-h2"}
-		if snap.Warp.TransportPref == "h3" {
+		var protos []string
+		switch snap.Warp.TransportPref {
+		case "wg":
+			protos = []string{"wg"}
+		case "masque":
+			protos = []string{"masque", "masque-h2"}
+		case "h3":
 			protos = []string{"masque"}
-		} else if snap.Warp.TransportPref == "h2" {
+		case "h2":
 			protos = []string{"masque-h2"}
+		default: // auto: WG + MASQUE (H3 + H2)
+			protos = []string{"wg", "masque", "masque-h2"}
 		}
 
 		hasV4, hasV6 := m.stackFlags()
@@ -1076,7 +1109,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		validMu.Lock()
 		curValidCount := len(validMap)
 		validMu.Unlock()
-		if curValidCount < snap.Scanner.ValidIPCount && len(h2Sorted) > 0 && snap.Warp.TransportPref != "h3" {
+		if curValidCount < snap.Scanner.ValidIPCount && len(h2Sorted) > 0 && snap.Warp.TransportPref != "h3" && snap.Warp.TransportPref != "wg" {
 			batchSize := snap.Scanner.PoolSize
 			if batchSize < 10 {
 				batchSize = 10
@@ -1181,12 +1214,6 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 				if !m.allowsEndpoint(ep, snap) || !MatchesColoFilter(ep.Colo, snap.Scanner.Colos, snap.Scanner.ExcludeColos) {
 					continue
 				}
-				if snap.Warp.TransportPref == "h3" && ep.Transport != "h3" {
-					continue
-				}
-				if snap.Warp.TransportPref == "h2" && ep.Transport != "h2" {
-					continue
-				}
 				if snap.Scanner.MaxLatencyMs > 0 && ep.TunRTTMs > float64(snap.Scanner.MaxLatencyMs) {
 					continue
 				}
@@ -1210,64 +1237,72 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	})
 
 	// Stage 3: Pre-pool Speed Test filter (drops nodes below speed_test.min_mbps before entering target pool)
-	if ctx.Err() == nil && m.usque.HasAccount() && (withSpeed || snap.Scanner.SpeedTest.Enabled) {
-		if m.usque.PrimaryInfo() == nil {
-			_ = m.BootstrapInitialTunnel(ctx)
-		}
-		stCfg := snap.Scanner.SpeedTest
-		limit := stCfg.MaxCandidates
-		if limit <= 0 {
-			limit = 8
-		}
-		if limit > len(newValid) {
-			limit = len(newValid)
-		}
-		timeout := time.Duration(stCfg.TimeoutSec) * time.Second
-		if timeout <= 0 {
-			timeout = 15 * time.Second
-		}
-
-		var speedPassed []store.Endpoint
-		for i := 0; i < limit && ctx.Err() == nil; i++ {
-			cand := newValid[i]
-			updateProgress("l3_speed_verify", i+1, limit, fmt.Sprintf("%s:%d", cand.IP, cand.Port))
-			rtt, mbps, colo, loc, spErr := m.measureEndpointSpeedViaStaging(ctx, cand, snap, stCfg.URL, timeout)
-			if spErr == nil && mbps >= stCfg.MinMbps {
-				cand.SpeedMbps = math.Round(mbps*100) / 100
-				if rtt > 0 {
-					cand.TunRTTMs = math.Round(rtt*100) / 100
-				}
-				if colo != "" {
-					cand.Colo = colo
-				}
-				if loc != "" {
-					cand.SeenAs = loc
-				}
-				cand.Score = ComputeScore(cand, snap.Scanner, snap.Warp)
-				cand.LastCheckedAt = time.Now().Unix()
-				_ = m.store.SaveEndpointMetrics(&cand)
-				m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": cand})
-				speedPassed = append(speedPassed, cand)
-			} else {
-				if rtt > 0 {
-					cand.TunRTTMs = math.Round(rtt*100) / 100
-				}
-				if spErr == nil {
-					cand.SpeedMbps = math.Round(mbps*100) / 100
-				}
-				cand.Score = ComputeScore(cand, snap.Scanner, snap.Warp)
-				_ = m.store.SaveEndpointMetrics(&cand)
-				m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": cand})
-				m.bus.Warnf("scanner", "Pre-pool speed filter dropped %s:%d (%.2f Mbps < %.2f Mbps)", cand.IP, cand.Port, cand.SpeedMbps, stCfg.MinMbps)
+	if ctx.Err() == nil && m.usque.HasAnyAccount() && (withSpeed || snap.Scanner.SpeedTest.Enabled) {
+		var speedEligible []store.Endpoint
+		for _, ep := range newValid {
+			if m.canUseTransport(ep.Transport) {
+				speedEligible = append(speedEligible, ep)
 			}
 		}
-		if len(speedPassed) > 0 {
-			sort.Slice(speedPassed, func(i, j int) bool { return speedPassed[i].Score > speedPassed[j].Score })
-			newValid = speedPassed
-		} else if len(newValid) > limit {
-			newValid = newValid[limit:]
-		} else {
-			newValid = nil
+		if len(speedEligible) > 0 {
+			if m.usque.PrimaryInfo() == nil {
+				_ = m.BootstrapInitialTunnel(ctx)
+			}
+			stCfg := snap.Scanner.SpeedTest
+			limit := stCfg.MaxCandidates
+			if limit <= 0 {
+				limit = 8
+			}
+			if limit > len(speedEligible) {
+				limit = len(speedEligible)
+			}
+			timeout := time.Duration(stCfg.TimeoutSec) * time.Second
+			if timeout <= 0 {
+				timeout = 15 * time.Second
+			}
+
+			var speedPassed []store.Endpoint
+			for i := 0; i < limit && ctx.Err() == nil; i++ {
+				cand := speedEligible[i]
+				updateProgress("l3_speed_verify", i+1, limit, fmt.Sprintf("%s:%d", cand.IP, cand.Port))
+				rtt, mbps, colo, loc, spErr := m.measureEndpointSpeedViaStaging(ctx, cand, snap, stCfg.URL, timeout)
+				if spErr == nil && mbps >= stCfg.MinMbps {
+					cand.SpeedMbps = math.Round(mbps*100) / 100
+					if rtt > 0 {
+						cand.TunRTTMs = math.Round(rtt*100) / 100
+					}
+					if colo != "" {
+						cand.Colo = colo
+					}
+					if loc != "" {
+						cand.SeenAs = loc
+					}
+					cand.Score = ComputeScore(cand, snap.Scanner, snap.Warp)
+					cand.LastCheckedAt = time.Now().Unix()
+					_ = m.store.SaveEndpointMetrics(&cand)
+					m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": cand})
+					speedPassed = append(speedPassed, cand)
+				} else {
+					if rtt > 0 {
+						cand.TunRTTMs = math.Round(rtt*100) / 100
+					}
+					if spErr == nil {
+						cand.SpeedMbps = math.Round(mbps*100) / 100
+					}
+					cand.Score = ComputeScore(cand, snap.Scanner, snap.Warp)
+					_ = m.store.SaveEndpointMetrics(&cand)
+					m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": cand})
+					m.bus.Warnf("scanner", "Pre-pool speed filter dropped %s:%d (%.2f Mbps < %.2f Mbps)", cand.IP, cand.Port, cand.SpeedMbps, stCfg.MinMbps)
+				}
+			}
+			if len(speedPassed) > 0 {
+				sort.Slice(speedPassed, func(i, j int) bool { return speedPassed[i].Score > speedPassed[j].Score })
+				newValid = speedPassed
+			} else if len(speedEligible) > limit {
+				newValid = speedEligible[limit:]
+			} else {
+				newValid = nil
+			}
 		}
 	}
 
@@ -1291,20 +1326,20 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	m.bus.Infof("scanner", "Target healthy pool updated: %d/%d nodes (replaced=%v)", len(finalPool), snap.Scanner.PoolSize, replaced)
 
 	// Stage 5: Post-pool sequential speed test if enabled
-	if ctx.Err() == nil && m.usque.HasAccount() && snap.Scanner.PostPoolSpeedTest.Enabled {
+	if ctx.Err() == nil && m.usque.HasAnyAccount() && snap.Scanner.PostPoolSpeedTest.Enabled {
 		updateProgress("l4_post_pool_speedtest", 0, len(finalPool), "")
 		m.runPostPoolSpeedTest(ctx)
 	}
 
 	// Stage 6: Activate/merit switch from final healthy pool
-	if ctx.Err() == nil && m.usque.HasAccount() {
+	if ctx.Err() == nil && m.usque.HasAnyAccount() {
 		if m.usque.PrimaryInfo() == nil {
 			_ = m.BootstrapInitialTunnel(ctx)
 		} else if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
 			if cur, err := m.store.GetEndpoint(p.Endpoint.ID); err == nil {
 				latestPool, _ := m.store.ListPoolEndpoints()
 				for _, cand := range latestPool {
-					if cand.ID == cur.ID || !m.allowsEndpoint(cand, snap) || cand.TunRTTMs <= 0 || cand.Score <= 0 {
+					if cand.ID == cur.ID || !m.allowsEndpoint(cand, snap) || !m.canUseTransport(cand.Transport) || cand.TunRTTMs <= 0 || cand.Score <= 0 {
 						continue
 					}
 					m.mu.Lock()
@@ -1394,6 +1429,7 @@ func (m *Monitor) State() RuntimeState {
 		Pool:           poolStats,
 		Scan:           scan,
 		WARPRegistered: m.usque.HasAccount(),
+		WGRegistered:   m.usque.HasWGAccount(),
 		ExitIP:         exitIP,
 		ExitCountry:    exitCountry,
 		Colo:           colo,

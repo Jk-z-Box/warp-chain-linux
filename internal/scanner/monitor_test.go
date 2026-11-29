@@ -41,6 +41,29 @@ func TestParseEndpointPool(t *testing.T) {
 	if len(eps2) < 250 {
 		t.Fatalf("expected >=250 endpoints from /24 CIDR, got %d", len(eps2))
 	}
+
+	wgPayload := "162.159.192.0/24\n[2606:4700:d0::a29f:c001]:2408"
+	epsWG := ParseEndpointPool(wgPayload, "", 1, 64)
+	wgCount := 0
+	for _, ep := range epsWG {
+		if ep.Transport == "wg" {
+			wgCount++
+			if ep.SNI != "" {
+				t.Fatalf("expected empty SNI for WG endpoint, got %q (%+v)", ep.SNI, ep)
+			}
+		} else {
+			t.Fatalf("expected only WG transport for WG range payload, got %+v", ep)
+		}
+	}
+	if wgCount == 0 {
+		t.Fatal("expected >0 WG endpoints parsed")
+	}
+	if !IsValidEndpoint(netip.MustParseAddr("162.159.192.5"), "wg") {
+		t.Fatal("162.159.192.5 must be valid for wg")
+	}
+	if IsValidEndpoint(netip.MustParseAddr("162.159.198.1"), "wg") {
+		t.Fatal("MASQUE subnet must not be classified valid for wg")
+	}
 }
 
 func TestProgressiveHealthCheckAndCooldown(t *testing.T) {
@@ -303,5 +326,56 @@ func TestIPModeSwitchEvictsIncompatiblePool(t *testing.T) {
 	}
 	if len(poolEps) != 1 || poolEps[0].IPVersion != 6 {
 		t.Fatalf("expected only IPv6 node remaining in pool after switching ip_mode=ipv6, got: %+v", poolEps)
+	}
+}
+
+func TestTransportPrefWGFiltersPool(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Paths.DataDir = dir
+	cfg.Warp.IPMode = "dual"
+	cfg.Warp.TransportPref = "auto"
+
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bus := logbus.New(50)
+	uq := usque.NewManager(cfg, bus)
+	sb := singbox.NewManager(cfg, st, bus)
+	mon := NewMonitor(cfg, st, uq, sb, bus, "test")
+
+	wgEp := store.Endpoint{IP: "162.159.192.5", Port: 2408, IPVersion: 4, Transport: "wg", TunRTTMs: 45, Score: 85, Status: "candidate"}
+	h3Ep := store.Endpoint{IP: "2606:4700:103::2", Port: 8095, IPVersion: 6, Transport: "h3", TunRTTMs: 90, Score: 70, Status: "candidate"}
+	for _, ep := range []*store.Endpoint{&wgEp, &h3Ep} {
+		if err := st.UpsertEndpoint(ep); err != nil {
+			t.Fatal(err)
+		}
+		ep.InPool = true
+		ep.PoolRole = "pool"
+		if err := st.SaveEndpointMetrics(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := cfg.Update(func(c *config.AppConfig) error {
+		c.Warp.TransportPref = "wg"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mon.OnConfigUpdated(context.Background())
+
+	poolEps, err := st.ListPoolEndpoints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(poolEps) != 1 || poolEps[0].Transport != "wg" {
+		t.Fatalf("expected only wg node remaining in pool after switching transport_pref=wg, got: %+v", poolEps)
 	}
 }

@@ -186,6 +186,12 @@ func (s *Store) seedDefaults() error {
 
 	// Clean up .1 / ::1 H2 rows that are invalid for MASQUE HTTP/2 (they serve normal HTTPS certs)
 	_, _ = s.db.Exec(`DELETE FROM endpoints WHERE transport='h2' AND ip IN ('162.159.197.1','162.159.198.1','162.159.199.1','2606:4700:102::1','2606:4700:103::1','2606:4700:104::1')`)
+	// Clean up WG-subnet IPs previously misclassified as MASQUE h2/h3
+	_, _ = s.db.Exec(`DELETE FROM endpoints WHERE transport IN ('h2','h3') AND (
+		ip LIKE '162.159.192.%' OR ip LIKE '162.159.193.%' OR ip LIKE '162.159.195.%' OR
+		ip LIKE '188.114.96.%' OR ip LIKE '188.114.97.%' OR ip LIKE '188.114.98.%' OR ip LIKE '188.114.99.%' OR
+		ip LIKE '2606:4700:d0:%' OR ip LIKE '2606:4700:d1:%'
+	)`)
 
 	sources := []EndpointSource{
 		{
@@ -204,6 +210,18 @@ func (s *Store) seedDefaults() error {
 			Name:         "MASQUE Official IPv6 Subnets",
 			Type:         "builtin_cidr",
 			URLOrContent: "2606:4700:103::/48\n2606:4700:104::/48\n2606:4700:102::/48",
+			Enabled:      true,
+		},
+		{
+			Name:         "WARP WireGuard Official IPv4",
+			Type:         "builtin_cidr",
+			URLOrContent: "162.159.192.0/24\n162.159.193.0/24\n162.159.195.0/24\n188.114.96.0/24\n188.114.97.0/24\n188.114.98.0/24\n188.114.99.0/24",
+			Enabled:      true,
+		},
+		{
+			Name:         "WARP WireGuard Official IPv6",
+			Type:         "builtin_cidr",
+			URLOrContent: "2606:4700:d0::/48\n2606:4700:d1::/48",
 			Enabled:      true,
 		},
 		{
@@ -242,12 +260,12 @@ func (s *Store) seedDefaults() error {
 		return err
 	}
 
-	// Seed complete official Cloudflare MASQUE & usque-app endpoint catalog in one transaction.
+	// Seed complete official Cloudflare MASQUE & WireGuard endpoint catalog in one transaction.
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO endpoints(ip, port, ip_version, transport, sni, status, check_tier, source_id) VALUES(?, ?, ?, ?, 'consumer-masque.cloudflareclient.com', 'candidate', 'FULL', 1)`)
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO endpoints(ip, port, ip_version, transport, sni, status, check_tier, source_id) VALUES(?, ?, ?, ?, ?, 'candidate', 'FULL', 1)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -255,7 +273,11 @@ func (s *Store) seedDefaults() error {
 	defer stmt.Close()
 
 	insertSeed := func(ip string, port, ver int, trans string) {
-		_, _ = stmt.Exec(ip, port, ver, trans)
+		sni := "consumer-masque.cloudflareclient.com"
+		if trans == "wg" {
+			sni = ""
+		}
+		_, _ = stmt.Exec(ip, port, ver, trans, sni)
 	}
 
 	h3Ports := []int{443, 500, 1701, 2408, 4443, 4500, 8095, 8443}
@@ -306,6 +328,34 @@ func (s *Store) seedDefaults() error {
 		}
 		for _, p := range h2AltPorts {
 			insertSeed(prefix+"2", p, 6, "h2")
+		}
+	}
+
+	// 5. Official WARP WireGuard UDP seeds (IPv4 + IPv6)
+	wgSeedPorts := []int{2408, 500, 1701, 4500}
+	for _, third := range []int{192, 193, 195} {
+		maxHost := 5
+		if third != 195 {
+			maxHost = 10
+		}
+		for last := 1; last <= maxHost; last++ {
+			for _, p := range wgSeedPorts {
+				insertSeed(fmt.Sprintf("162.159.%d.%d", third, last), p, 4, "wg")
+			}
+		}
+	}
+	for _, third := range []int{96, 97, 98, 99} {
+		for last := 1; last <= 5; last++ {
+			for _, p := range wgSeedPorts {
+				insertSeed(fmt.Sprintf("188.114.%d.%d", third, last), p, 4, "wg")
+			}
+		}
+	}
+	for _, prefix := range []string{"2606:4700:d0::a29f:c00", "2606:4700:d1::a29f:c00"} {
+		for last := 1; last <= 5; last++ {
+			for _, p := range wgSeedPorts {
+				insertSeed(fmt.Sprintf("%s%x", prefix, last), p, 6, "wg")
+			}
 		}
 	}
 
@@ -400,7 +450,7 @@ func scanEndpoint(sc rowScanner) (Endpoint, error) {
 }
 
 func (s *Store) UpsertEndpoint(ep *Endpoint) error {
-	if ep.SNI == "" {
+	if ep.SNI == "" && ep.Transport != "wg" {
 		ep.SNI = "consumer-masque.cloudflareclient.com"
 	}
 	if ep.CheckTier == "" {

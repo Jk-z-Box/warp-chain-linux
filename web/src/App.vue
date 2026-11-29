@@ -88,9 +88,15 @@ const preferredColosText = ref('')
 const blacklistText = ref('')
 const forceTestText = ref('')
 const exemptText = ref('')
+const wgReservedText = ref('')
 
 function splitListText(txt: string): string[] {
   return txt.split(/[\n,\s]+/).map(s => s.trim()).filter(Boolean)
+}
+
+function parseWGReservedText(txt: string): number[] {
+  const nums = txt.split(/[\n,\s]+/).map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n >= 0 && n <= 255)
+  return nums.length === 3 ? nums : []
 }
 
 function syncStrategyTexts(cfg: any) {
@@ -101,6 +107,7 @@ function syncStrategyTexts(cfg: any) {
   blacklistText.value = (sc.ip_blacklist || []).join('\n')
   forceTestText.value = (sc.post_pool_speed_test?.force_test_list || []).join('\n')
   exemptText.value = (sc.post_pool_speed_test?.exempt_list || []).join('\n')
+  wgReservedText.value = (cfg?.warp?.wg_reserved || []).join(', ')
 }
 
 let ws: WebSocket | null = null
@@ -270,6 +277,15 @@ async function registerWARP() {
       body: JSON.stringify({ team_jwt: warpTeamJWT.value, license_key: warpLicense.value }),
     })
     notify('WARP 注册成功，正在启动隧道')
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
+}
+
+async function registerWG() {
+  try {
+    notify('正在生成 / 同步 WireGuard UDP 凭据...')
+    const res = await api<any>('/api/warp/wg-register', { method: 'POST' })
+    notify(`WARP WireGuard 凭据已就绪 (${res.ipv4 || res.source || 'wg'})`)
     await loadAll()
   } catch (e: any) { notify(e.message) }
 }
@@ -577,6 +593,9 @@ async function copyText(t: string) {
 
 async function saveSysConfig() {
   try {
+    if (sysConfig.value?.warp) {
+      sysConfig.value.warp.wg_reserved = parseWGReservedText(wgReservedText.value)
+    }
     await api('/api/config', { method: 'PUT', body: JSON.stringify(sysConfig.value) })
     notify('系统设置已保存')
     await loadAll()
@@ -586,6 +605,9 @@ async function saveSysConfig() {
 async function saveStrategyConfig() {
   if (!sysConfig.value) return
   try {
+    if (sysConfig.value.warp) {
+      sysConfig.value.warp.wg_reserved = parseWGReservedText(wgReservedText.value)
+    }
     sysConfig.value.scanner.colos = splitListText(colosText.value)
     sysConfig.value.scanner.exclude_colos = splitListText(excludeColosText.value)
     sysConfig.value.scanner.preferred_colos = splitListText(preferredColosText.value)
@@ -699,16 +721,19 @@ function slotBadge(state: string) {
     <!-- TAB 1: DASHBOARD -->
     <div v-if="tab==='dashboard'" class="grid" style="gap:16px;">
       <!-- WARP Registration Banner if missing -->
-      <div v-if="status && !status.runtime.warp_registered" class="card" style="border-color:var(--amber);">
+      <div v-if="status && (!status.runtime.warp_registered || !status.runtime.wg_registered)" class="card" style="border-color:var(--amber);">
         <div class="flex between wrap gap-3">
           <div>
-            <strong>尚未注册 Cloudflare WARP MASQUE 设备</strong>
-            <div class="muted" style="font-size:13px;">注册一次即可启动多槽位 MASQUE 隧道与自动优选（可选填写 ZeroTrust Team JWT 或 WARP+ License）。</div>
+            <strong>{{ !status.runtime.warp_registered ? '尚未注册 Cloudflare WARP 设备' : 'MASQUE 已注册，可选同步 WireGuard UDP 凭据' }}</strong>
+            <div class="muted" style="font-size:13px;">注册一次即可同时支持 MASQUE (H3/H2) 与 WireGuard UDP 多槽位统一优选（可选填写 ZeroTrust Team JWT 或 WARP+ License）。</div>
           </div>
           <div class="flex gap-2 wrap">
-            <input class="input" style="width:180px;" v-model="warpLicense" placeholder="可选 License Key" />
-            <input class="input" style="width:180px;" v-model="warpTeamJWT" placeholder="可选 Team JWT" />
-            <button class="btn btn-primary" @click="registerWARP">一键注册 WARP</button>
+            <template v-if="!status.runtime.warp_registered">
+              <input class="input" style="width:180px;" v-model="warpLicense" placeholder="可选 License Key" />
+              <input class="input" style="width:180px;" v-model="warpTeamJWT" placeholder="可选 Team JWT" />
+              <button class="btn btn-primary" @click="registerWARP">一键注册 MASQUE</button>
+            </template>
+            <button v-if="!status.runtime.wg_registered" class="btn" @click="registerWG">注册/同步 WG 凭据</button>
           </div>
         </div>
       </div>
@@ -788,7 +813,7 @@ function slotBadge(state: string) {
       <div class="grid grid-2">
         <div class="card">
           <div class="flex between" style="margin-bottom:12px;">
-            <strong>多槽位 MASQUE 隧道状态 (Blue-Green 热备)</strong>
+            <strong>多槽位 WARP 隧道状态 (MASQUE / WG Blue-Green 热备)</strong>
             <div class="flex gap-2">
               <button class="btn btn-sm btn-primary" :disabled="status?.runtime?.scan?.running" @click="startScan(false)">快速优选</button>
               <button class="btn btn-sm" :disabled="status?.runtime?.scan?.running" @click="startScan(true)">深度测速优选</button>
@@ -806,7 +831,7 @@ function slotBadge(state: string) {
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>槽位</th><th>角色</th><th>本地端口</th><th>状态</th><th>目标 Endpoint</th><th>协议</th></tr></thead>
+              <thead><tr><th>槽位</th><th>角色</th><th>本地端口</th><th>状态</th><th>目标 Endpoint</th><th>协议 / 引擎</th></tr></thead>
               <tbody>
                 <tr v-for="sl in status?.runtime?.slots || []" :key="sl.index">
                   <td class="mono">{{ sl.tag }}</td>
@@ -814,7 +839,7 @@ function slotBadge(state: string) {
                   <td class="mono">127.0.0.1:{{ sl.port }}</td>
                   <td><span class="badge" :class="slotBadge(sl.state)">{{ sl.state }}</span></td>
                   <td class="mono">{{ sl.endpoint ? `${sl.endpoint.ip}:${sl.endpoint.port}` : '-' }}</td>
-                  <td>{{ sl.endpoint?.transport?.toUpperCase() || '-' }}</td>
+                  <td>{{ sl.endpoint?.transport?.toUpperCase() || '-' }}<span v-if="sl.engine" class="muted" style="font-size:11px;"> · {{ sl.engine }}</span></td>
                 </tr>
               </tbody>
             </table>
@@ -878,8 +903,9 @@ function slotBadge(state: string) {
             <option value="cooldown">冷却 (Cooldown)</option>
             <option value="banned">拉黑 (Banned)</option>
           </select>
-          <select class="input" style="width:120px;" v-model="epTransFilter" @change="reloadEndpoints">
+          <select class="input" style="width:150px;" v-model="epTransFilter" @change="reloadEndpoints">
             <option value="all">全部协议</option>
+            <option value="wg">WG (WireGuard UDP)</option>
             <option value="h3">H3 (QUIC)</option>
             <option value="h2">H2 (TCP)</option>
           </select>
@@ -932,8 +958,8 @@ function slotBadge(state: string) {
                 <span v-if="ep.in_pool && ep.pool_role==='exempt'" class="badge badge-blue" style="margin-left:4px;">豁免池</span>
                 <span v-else-if="ep.in_pool" class="badge badge-green" style="margin-left:4px;">健康池</span>
               </td>
-              <td><span class="badge" :class="ep.transport==='h3'?'badge-purple':'badge-blue'">{{ ep.transport.toUpperCase() }}</span></td>
-              <td class="mono muted">{{ ep.sni }}</td>
+              <td><span class="badge" :class="ep.transport==='wg'?'badge-green':ep.transport==='h3'?'badge-purple':'badge-blue'">{{ ep.transport.toUpperCase() }}</span></td>
+              <td class="mono muted">{{ ep.sni || '-' }}</td>
               <td>{{ ep.colo || '-' }}</td>
               <td>{{ ep.rtt_ms ? ep.rtt_ms.toFixed(1)+' ms' : '-' }}</td>
               <td><strong>{{ ep.tun_rtt_ms ? ep.tun_rtt_ms.toFixed(1)+' ms' : '-' }}</strong></td>
@@ -1250,12 +1276,26 @@ function slotBadge(state: string) {
             <option value="auto">自动 (auto)</option><option value="ipv4">仅 IPv4</option><option value="ipv6">仅 IPv6</option><option value="dual">双栈 (dual)</option>
           </select>
         </div>
-        <div class="form-row"><label>MASQUE 传输偏好</label>
+        <div class="form-row"><label>传输协议偏好 (transport_pref)</label>
           <select class="input" v-model="sysConfig.warp.transport_pref">
-            <option value="auto">自动 (H3/H2 双栈热备)</option><option value="h3">优先 HTTP/3 (QUIC)</option><option value="h2">优先 HTTP/2 (TCP 443)</option>
+            <option value="auto">自动优选 (WG + MASQUE 同池竞争)</option>
+            <option value="wg">仅 WireGuard UDP (wg)</option>
+            <option value="masque">仅 MASQUE (H3 + H2)</option>
+            <option value="h3">仅 HTTP/3 (QUIC)</option>
+            <option value="h2">仅 HTTP/2 (TCP 443)</option>
           </select>
         </div>
-        <div class="form-row"><label>默认 MASQUE SNI</label><input class="input" v-model="sysConfig.warp.default_sni" /></div>
+        <div class="grid grid-2">
+          <div class="form-row"><label>默认 MASQUE SNI</label><input class="input" v-model="sysConfig.warp.default_sni" /></div>
+          <div class="form-row"><label>WireGuard MTU</label><input class="input" type="number" v-model.number="sysConfig.warp.wg_mtu" /></div>
+        </div>
+        <div class="form-row">
+          <label>WireGuard Reserved 字节 (留空默认无，格式如 12, 34, 56)</label>
+          <div class="flex gap-2">
+            <input class="input mono" v-model="wgReservedText" placeholder="可选 3 字节: 例如 12, 34, 56" />
+            <button class="btn" @click="registerWG">{{ status?.runtime?.wg_registered ? '重注册/同步 WG' : '注册 WG 凭据' }}</button>
+          </div>
+        </div>
         <div class="form-row"><label>GitHub 加速镜像前缀 (国内 VPS 冷启动)</label><input class="input" v-model="sysConfig.network.github_mirror" placeholder="例如 https://ghfast.top/" /></div>
         <div class="form-row"><label>外部访问域名/IP (NAT VPS 端口映射填此项)</label><input class="input" v-model="sysConfig.network.external_host" /></div>
         <div class="grid grid-2">
