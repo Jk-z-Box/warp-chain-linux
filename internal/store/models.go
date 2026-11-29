@@ -31,14 +31,20 @@ type Endpoint struct {
 	SpeedMbps     float64 `json:"speed_mbps"`
 	E2ERTTMs      float64 `json:"e2e_rtt_ms"`
 	Score         float64 `json:"score"`
-	CheckTier     string  `json:"check_tier"` // FULL | MEDIUM | LIGHT
-	Status        string  `json:"status"`     // active | standby | candidate | cooldown | banned
-	Pinned        bool    `json:"pinned"`
-	FailCount     int     `json:"fail_count"`
-	SuccessStreak int     `json:"success_streak"`
-	CooldownUntil int64   `json:"cooldown_until"`
-	LastCheckedAt int64   `json:"last_checked_at"`
-	SourceID      int64   `json:"source_id"`
+	CheckTier         string  `json:"check_tier"` // FULL | MEDIUM | LIGHT
+	Status            string  `json:"status"`     // active | standby | candidate | cooldown | banned
+	Pinned            bool    `json:"pinned"`
+	FailCount         int     `json:"fail_count"`
+	SuccessStreak     int     `json:"success_streak"`
+	CooldownUntil     int64   `json:"cooldown_until"`
+	LastCheckedAt     int64   `json:"last_checked_at"`
+	SourceID          int64   `json:"source_id"`
+	InPool            bool    `json:"in_pool"`
+	PoolRole          string  `json:"pool_role"` // "" | "pool" | "exempt"
+	RecoverySuccesses int     `json:"recovery_successes"`
+	ExemptSamples     int     `json:"exempt_samples"`
+	ExemptCooldowns   int     `json:"exempt_cooldowns"`
+	ExemptWindowStart int64   `json:"exempt_window_start"`
 }
 
 type EndpointHistory struct {

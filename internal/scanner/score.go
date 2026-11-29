@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -10,13 +11,12 @@ import (
 )
 
 // ComputeScore calculates the composite quality score for a WARP MASQUE endpoint.
-// Higher is better (typical healthy score range: 30..150).
+// Verified measured endpoints score higher than unmeasured ones; unverified L1-only
+// endpoints are bounded to 1..12 so they never outrank real MASQUE tunnels.
 func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.WarpConfig) float64 {
 	if ep.Status == "banned" {
 		return -9999
 	}
-	// Unverified L1-only pre-screen endpoints (tun_rtt_ms == 0) get a bounded
-	// pre-screen score (1..12) so they never outrank verified MASQUE tunnels (20..150).
 	if ep.TunRTTMs <= 0 {
 		if ep.RTTMs <= 0 {
 			return 0
@@ -26,40 +26,62 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 	}
 	rtt := ep.TunRTTMs
 
-	// Bandwidth contribution (0..60 points, capped at 150 Mbps)
+	bwWeight := cfg.ScoreWeights.Bandwidth
+	if bwWeight <= 0 {
+		bwWeight = 60.0
+	}
+	latWeight := cfg.ScoreWeights.Latency
+	if latWeight <= 0 {
+		latWeight = 50.0
+	}
+	lossWeight := cfg.ScoreWeights.Loss
+	if lossWeight <= 0 {
+		lossWeight = 3.0
+	}
+	coloWeight := cfg.ScoreWeights.Colo
+	if coloWeight <= 0 {
+		coloWeight = 20.0
+	}
+
+	// Logarithmic bandwidth curve over 0..100 Mbps so China VPS 5-20 Mbps nodes
+	// differentiate cleanly and ALWAYS outrank unmeasured (bw == 0) nodes.
 	bw := ep.SpeedMbps
-	if bw > 150 {
-		bw = 150
-	}
-	bwScore := (bw / 150.0) * 60.0
-	if bw == 0 {
-		// Unmeasured speed gets neutral baseline so measured fast nodes rank higher
-		bwScore = 15.0
+	var bwScore float64
+	if bw <= 0 {
+		bwScore = 2.0
+	} else {
+		ratio := math.Log1p(bw) / math.Log1p(100.0)
+		if ratio > 1.0 {
+			ratio = 1.0
+		}
+		bwScore = bwWeight * ratio
 	}
 
-	// Latency score (0..50 points, lower RTT is better)
-	rttScore := math.Max(0, 50.0*(1.0-rtt/350.0))
+	maxLat := float64(cfg.MaxLatencyMs)
+	if maxLat <= 0 {
+		maxLat = float64(cfg.MaxRTTMs)
+	}
+	if maxLat < 350 {
+		maxLat = 350
+	}
+	rttScore := math.Max(0, latWeight*(1.0-rtt/maxLat))
 
-	// E2E chain latency bonus/penalty if measured
 	e2ePenalty := 0.0
 	if ep.E2ERTTMs > 0 {
 		e2ePenalty = math.Min(25.0, ep.E2ERTTMs/30.0)
 	}
 
-	// Packet loss & jitter penalty
-	lossPenalty := ep.LossPct * 3.0
+	lossPenalty := ep.LossPct * lossWeight
 	jitterPenalty := math.Min(15.0, ep.JitterMs/5.0)
 
-	// Colo preference bonus
 	coloBonus := 0.0
 	for i, c := range cfg.PreferredColos {
 		if strings.EqualFold(strings.TrimSpace(c), ep.Colo) && ep.Colo != "" {
-			coloBonus = math.Max(5.0, 20.0-float64(i)*3.0)
+			coloBonus = math.Max(5.0, coloWeight-float64(i)*3.0)
 			break
 		}
 	}
 
-	// Transport preference bonus
 	transBonus := 0.0
 	switch warpCfg.TransportPref {
 	case "h3":
@@ -70,7 +92,7 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 		if ep.Transport == "h2" {
 			transBonus = 10.0
 		}
-	default: // auto: slight preference to H3 when healthy
+	default:
 		if ep.Transport == "h3" {
 			transBonus = 3.0
 		}
@@ -80,11 +102,50 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 	return math.Round(score*100) / 100
 }
 
-// ApplyHealthCheckResult updates cfnat-style progressive check tier (FULL -> MEDIUM -> LIGHT)
-// and cooldown state for an endpoint after a health probe.
+// MatchesColoFilter enforces cfnat-style colo whitelist & blacklist filtering.
+// An unknown colo passes when whitelist is empty (and cannot violate blacklist);
+// when whitelist is non-empty, colo must be known and listed.
+func MatchesColoFilter(colo string, whitelist, blacklist []string) bool {
+	c := strings.ToUpper(strings.TrimSpace(colo))
+	for _, b := range blacklist {
+		if c != "" && strings.EqualFold(c, strings.TrimSpace(b)) {
+			return false
+		}
+	}
+	if len(whitelist) == 0 {
+		return true
+	}
+	if c == "" {
+		return false
+	}
+	for _, w := range whitelist {
+		if strings.EqualFold(c, strings.TrimSpace(w)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyHealthCheckResult updates progressive check tier and cfnat-style cooldown eviction state.
 func ApplyHealthCheckResult(ep *store.Endpoint, ok bool, rttMs, lossPct float64, cfg config.ScannerConfig, now time.Time) {
 	ep.LastCheckedAt = now.Unix()
-	if ok && lossPct <= cfg.MaxLossPct && (cfg.MaxRTTMs <= 0 || rttMs <= float64(cfg.MaxRTTMs)) {
+	maxLat := cfg.MaxLatencyMs
+	if maxLat <= 0 {
+		maxLat = cfg.MaxRTTMs
+	}
+	failThreshold := cfg.HealthFailures
+	if failThreshold <= 0 {
+		failThreshold = cfg.FailThreshold
+	}
+	if failThreshold <= 0 {
+		failThreshold = 3
+	}
+	cooldownMin := cfg.RecoveryCooldownMin
+	if cooldownMin <= 0 {
+		cooldownMin = 5
+	}
+
+	if ok && lossPct <= cfg.MaxLossPct && (maxLat <= 0 || rttMs <= float64(maxLat)) {
 		if ep.TunRTTMs > 0 && rttMs > 0 {
 			ep.JitterMs = math.Round(math.Abs(rttMs-ep.TunRTTMs)*100) / 100
 		}
@@ -98,7 +159,6 @@ func ApplyHealthCheckResult(ep *store.Endpoint, ok bool, rttMs, lossPct float64,
 		if ep.Status == "cooldown" {
 			ep.Status = "candidate"
 		}
-		// Progressive tier demotion (saves CPU/bandwidth on stable nodes)
 		switch {
 		case ep.SuccessStreak >= 6:
 			ep.CheckTier = "LIGHT"
@@ -110,21 +170,22 @@ func ApplyHealthCheckResult(ep *store.Endpoint, ok bool, rttMs, lossPct float64,
 		return
 	}
 
-	// Any failure immediately escalates back to FULL strict checks
 	ep.FailCount++
 	ep.SuccessStreak = 0
+	ep.RecoverySuccesses = 0
 	ep.CheckTier = "FULL"
 	if lossPct > ep.LossPct {
 		ep.LossPct = lossPct
 	}
-	if ep.FailCount >= cfg.FailThreshold && !ep.Pinned && ep.Status != "banned" {
+	if ep.FailCount >= failThreshold && !ep.Pinned && ep.Status != "banned" {
 		ep.Status = "cooldown"
-		// Exponential backoff: 15m, 30m, 60m (cap 120m)
-		shift := ep.FailCount - cfg.FailThreshold
+		ep.InPool = false
+		ep.PoolRole = ""
+		shift := ep.FailCount - failThreshold
 		if shift > 3 {
 			shift = 3
 		}
-		backoff := (15 * time.Minute) << shift
+		backoff := (time.Duration(cooldownMin) * time.Minute) << shift
 		ep.CooldownUntil = now.Add(backoff).Unix()
 	}
 }
@@ -160,4 +221,82 @@ func ShouldMeritSwitch(current, candidate store.Endpoint, cfg config.ScannerConf
 	}
 	requiredRatio := 1.0 + (cfg.SwitchScoreDelta / 100.0)
 	return candidate.Score >= current.Score*requiredRatio
+}
+
+// SelectMergedPool implements the cfnat-linux reselect merge/replace rule:
+// if the new scan's best node beats the current healthy pool's best node (or current pool is empty),
+// hot-replace the regular pool with the new top nodes; otherwise keep existing healthy nodes
+// and top up remaining slots up to poolSize from newValid.
+func SelectMergedPool(currentPool, newValid []store.Endpoint, poolSize int) (finalPool []store.Endpoint, replaced bool) {
+	if poolSize <= 0 {
+		poolSize = 10
+	}
+	eligible := func(ep store.Endpoint) bool {
+		return ep.Status != "banned" && ep.Status != "cooldown" && ep.PoolRole != "exempt"
+	}
+
+	var cur []store.Endpoint
+	bestCurScore := -1e9
+	for _, ep := range currentPool {
+		if !eligible(ep) {
+			continue
+		}
+		cur = append(cur, ep)
+		if ep.Score > bestCurScore {
+			bestCurScore = ep.Score
+		}
+	}
+
+	var cand []store.Endpoint
+	bestNewScore := -1e9
+	for _, ep := range newValid {
+		if !eligible(ep) {
+			continue
+		}
+		cand = append(cand, ep)
+		if ep.Score > bestNewScore {
+			bestNewScore = ep.Score
+		}
+	}
+
+	key := func(ep store.Endpoint) string {
+		return fmt.Sprintf("%s|%d|%s|%s", ep.IP, ep.Port, ep.Transport, ep.SNI)
+	}
+	seen := make(map[string]struct{}, poolSize*2)
+	addUnique := func(ep store.Endpoint) {
+		if len(finalPool) >= poolSize {
+			return
+		}
+		k := key(ep)
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		ep.InPool = true
+		ep.PoolRole = "pool"
+		finalPool = append(finalPool, ep)
+	}
+
+	if len(cur) == 0 || (len(cand) > 0 && bestNewScore > bestCurScore) {
+		replaced = len(cur) > 0
+		for _, ep := range cand {
+			addUnique(ep)
+		}
+		// Keep pinned active items if pool still has room
+		for _, ep := range cur {
+			if ep.Pinned || ep.Status == "active" {
+				addUnique(ep)
+			}
+		}
+		return finalPool, replaced
+	}
+
+	// Current pool is at least as good as new scan's best: keep healthy pool and top up to poolSize.
+	for _, ep := range cur {
+		addUnique(ep)
+	}
+	for _, ep := range cand {
+		addUnique(ep)
+	}
+	return finalPool, false
 }

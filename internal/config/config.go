@@ -54,24 +54,110 @@ type WarpConfig struct {
 	TunnelMode     string `json:"tunnel_mode"`      // socks | nativetun
 }
 
+type ScoreWeightsConfig struct {
+	Bandwidth float64 `json:"bandwidth"`
+	Latency   float64 `json:"latency"`
+	Loss      float64 `json:"loss"`
+	Colo      float64 `json:"colo"`
+}
+
+type SpeedTestConfig struct {
+	Enabled       bool    `json:"enabled"`
+	URL           string  `json:"url"`
+	MinMbps       float64 `json:"min_mbps"`
+	TimeoutSec    int     `json:"timeout_sec"`
+	MaxCandidates int     `json:"max_candidates"`
+	Concurrency   int     `json:"concurrency"`
+}
+
+type PostPoolSpeedTestConfig struct {
+	Enabled                    bool     `json:"enabled"`
+	MinMbps                    float64  `json:"min_mbps"`
+	TimeoutSec                 int      `json:"timeout_sec"`
+	AutoBlacklist              bool     `json:"auto_blacklist"`
+	ExemptEnabled              bool     `json:"exempt_enabled"`
+	ExemptList                 []string `json:"exempt_list"`
+	ForceTestList              []string `json:"force_test_list"`
+	ExemptDirectPoolEnabled    bool     `json:"exempt_direct_pool_enabled"`
+	ExemptLatencyFilterEnabled bool     `json:"exempt_latency_filter_enabled"`
+	ExemptMaxLatencyMs         int      `json:"exempt_max_latency_ms"`
+	ExemptProbeMode            string   `json:"exempt_probe_mode"`
+	ExemptLatencyConcurrency   int      `json:"exempt_latency_concurrency"`
+	ExemptRecoveryEvictEnabled bool     `json:"exempt_recovery_evict_enabled"`
+	ExemptRecoveryWindowHours  int      `json:"exempt_recovery_window_hours"`
+	ExemptRecoveryMaxRatio     float64  `json:"exempt_recovery_max_ratio"`
+	ExemptRecoveryMinSamples   int      `json:"exempt_recovery_min_samples"`
+}
+
+type BlacklistSpeedTestConfig struct {
+	Enabled       bool `json:"enabled"`
+	IntervalHours int  `json:"interval_hours"`
+	TimeoutSec    int  `json:"timeout_sec"`
+	Concurrency   int  `json:"concurrency"`
+}
+
 type ScannerConfig struct {
-	Enabled            bool     `json:"enabled"`
-	ScanIntervalMin    int      `json:"scan_interval_min"`
-	MaxConcurrency     int      `json:"max_concurrency"`
-	RateLimitPPS       int      `json:"rate_limit_pps"`
-	MaxRTTMs           int      `json:"max_rtt_ms"`
-	MaxLossPct         float64  `json:"max_loss_pct"`
-	MinSpeedMbps       float64  `json:"min_speed_mbps"`
-	SpeedTestTopK      int      `json:"speed_test_top_k"`
-	PreferredColos     []string `json:"preferred_colos"`
-	SwitchScoreDelta   float64  `json:"switch_score_delta_pct"`
-	SwitchCooldownMin  int      `json:"switch_cooldown_min"`
-	FailThreshold      int      `json:"fail_threshold"`
-	HealthFullSec      int      `json:"health_full_sec"`
-	HealthMediumSec    int      `json:"health_medium_sec"`
-	HealthLightSec     int      `json:"health_light_sec"`
-	E2ETestURL         string   `json:"e2e_test_url"`
-	SpeedTestURL       string   `json:"speed_test_url"`
+	SchemaVersion int  `json:"schema_version"`
+	Enabled       bool `json:"enabled"`
+
+	// Pool & sampling (cfnat-linux aligned)
+	RandomIPs       bool     `json:"random_ips"`
+	MaxCandidates   int      `json:"max_candidates"`
+	ValidIPCount    int      `json:"valid_ip_count"`
+	PoolSize        int      `json:"pool_size"`
+	MinHealthyCount int      `json:"min_healthy_count"`
+	Colos           []string `json:"colos"`
+	ExcludeColos    []string `json:"exclude_colos"`
+	PreferredColos  []string `json:"preferred_colos"`
+
+	// Latency & per-stage probe modes
+	MaxLatencyMs      int     `json:"max_latency_ms"`
+	MaxRTTMs          int     `json:"max_rtt_ms"` // legacy alias synced with max_latency_ms
+	DialTimeoutMs     int     `json:"dial_timeout_ms"`
+	MaxLossPct        float64 `json:"max_loss_pct"`
+	CheckURL          string  `json:"check_url"`
+	E2ETestURL        string  `json:"e2e_test_url"` // legacy alias synced with check_url
+	ExpectedStatus    int     `json:"expected_status"`
+	ScanProbeMode     string  `json:"scan_probe_mode"`     // masque_tunnel | tls_mtls | tcp
+	HealthProbeMode   string  `json:"health_probe_mode"`   // masque_tunnel | tls_mtls | tcp
+	RecoveryProbeMode string  `json:"recovery_probe_mode"` // masque_tunnel | tls_mtls | tcp
+
+	// Independent concurrencies & pacing
+	Concurrency                int  `json:"concurrency"`
+	MaxConcurrency             int  `json:"max_concurrency"` // legacy alias
+	RateLimitPPS               int  `json:"rate_limit_pps"`
+	ScanProbeConcurrency       int  `json:"scan_probe_concurrency"`
+	HealthConcurrencyEnabled   bool `json:"health_concurrency_enabled"`
+	HealthConcurrency          int  `json:"health_concurrency"`
+	RecoveryConcurrencyEnabled bool `json:"recovery_concurrency_enabled"`
+	RecoveryConcurrency        int  `json:"recovery_concurrency"`
+
+	// Schedules, recovery & merit switching
+	ScanIntervalEnabled       bool    `json:"scan_interval_enabled"`
+	ScanIntervalMin           int     `json:"scan_interval_min"`
+	LatencyMonitorIntervalSec int     `json:"latency_monitor_interval_sec"`
+	HealthIntervalSec         int     `json:"health_interval_sec"`
+	HealthFailures            int     `json:"health_failures"`
+	FailThreshold             int     `json:"fail_threshold"` // legacy alias
+	HealthFullSec             int     `json:"health_full_sec"`
+	HealthMediumSec           int     `json:"health_medium_sec"`
+	HealthLightSec            int     `json:"health_light_sec"`
+	RecoveryCooldownMin       int     `json:"recovery_cooldown_min"`
+	RecoverySuccesses         int     `json:"recovery_successes"`
+	SwitchScoreDelta          float64 `json:"switch_score_delta_pct"`
+	SwitchCooldownMin         int     `json:"switch_cooldown_min"`
+
+	// Speed filters & IP lists
+	ScoreWeights       ScoreWeightsConfig       `json:"score_weights"`
+	SpeedTest          SpeedTestConfig          `json:"speed_test"`
+	PostPoolSpeedTest  PostPoolSpeedTestConfig  `json:"post_pool_speed_test"`
+	BlacklistSpeedTest BlacklistSpeedTestConfig `json:"blacklist_speed_test"`
+	IPBlacklist        []string                 `json:"ip_blacklist"`
+
+	// Legacy speed fields kept synchronized for compatibility
+	MinSpeedMbps  float64 `json:"min_speed_mbps"`
+	SpeedTestTopK int     `json:"speed_test_top_k"`
+	SpeedTestURL  string  `json:"speed_test_url"`
 }
 
 type NetworkConfig struct {
@@ -100,58 +186,143 @@ func Default() *AppConfig {
 		path: DefaultConfigPath,
 		ConfigData: ConfigData{
 			Web: WebConfig{
-			ListenAddr: "0.0.0.0:8790",
-			Username:   "admin",
-			BasePath:   "/",
-		},
-		Paths: PathsConfig{
-			UsqueBin:     "/usr/local/bin/usque",
-			SingboxBin:   "/usr/local/bin/sing-box",
-			WarpscoutBin: "/usr/local/bin/warpscout",
-			DataDir:      DefaultDataDir,
-			UsqueAccount: "/etc/warp-chain/usque-account.json",
-		},
-		Warp: WarpConfig{
-			IPMode:        "auto",
-			TransportPref: "auto",
-			DefaultSNI:    "consumer-masque.cloudflareclient.com",
-			MTU:           1280,
-			UDPTimeoutSec: 120,
-			ActiveSlots:   2,
-			BaseSlotPort:  10801,
-			ClashAPIPort:  9090,
-			TunnelMode:    "socks",
-		},
-		Scanner: ScannerConfig{
-			Enabled:           true,
-			ScanIntervalMin:   30,
-			MaxConcurrency:    16,
-			RateLimitPPS:      25,
-			MaxRTTMs:          500,
-			MaxLossPct:        10,
-			MinSpeedMbps:      5,
-			SpeedTestTopK:     8,
-			PreferredColos:    []string{},
-			SwitchScoreDelta:  20,
-			SwitchCooldownMin: 10,
-			FailThreshold:     3,
-			HealthFullSec:     30,
-			HealthMediumSec:   90,
-			HealthLightSec:    180,
-			E2ETestURL:        "https://www.cloudflare.com/cdn-cgi/trace",
-			SpeedTestURL:      "https://speed.cloudflare.com/__down?bytes=2097152",
-		},
-		Network: NetworkConfig{},
+				ListenAddr: "0.0.0.0:8790",
+				Username:   "admin",
+				BasePath:   "/",
+			},
+			Paths: PathsConfig{
+				UsqueBin:     "/usr/local/bin/usque",
+				SingboxBin:   "/usr/local/bin/sing-box",
+				WarpscoutBin: "/usr/local/bin/warpscout",
+				DataDir:      DefaultDataDir,
+				UsqueAccount: "/etc/warp-chain/usque-account.json",
+			},
+			Warp: WarpConfig{
+				IPMode:        "auto",
+				TransportPref: "auto",
+				DefaultSNI:    "consumer-masque.cloudflareclient.com",
+				MTU:           1280,
+				UDPTimeoutSec: 120,
+				ActiveSlots:   2,
+				BaseSlotPort:  10801,
+				ClashAPIPort:  9090,
+				TunnelMode:    "socks",
+			},
+			Scanner: defaultScannerConfig(),
+			Network: NetworkConfig{},
 		},
 	}
 	cfg.EnsureDefaults()
 	return cfg
 }
 
+func defaultScannerConfig() ScannerConfig {
+	return ScannerConfig{
+		SchemaVersion: 2,
+		Enabled:       true,
+
+		RandomIPs:       true,
+		MaxCandidates:   500,
+		ValidIPCount:    20,
+		PoolSize:        10,
+		MinHealthyCount: 5,
+		Colos:           []string{},
+		ExcludeColos:    []string{},
+		PreferredColos:  []string{},
+
+		MaxLatencyMs:      500,
+		MaxRTTMs:          500,
+		DialTimeoutMs:     3000,
+		MaxLossPct:        10,
+		CheckURL:          "https://www.cloudflare.com/cdn-cgi/trace",
+		E2ETestURL:        "https://www.cloudflare.com/cdn-cgi/trace",
+		ExpectedStatus:    200,
+		ScanProbeMode:     "masque_tunnel",
+		HealthProbeMode:   "masque_tunnel",
+		RecoveryProbeMode: "masque_tunnel",
+
+		Concurrency:                32,
+		MaxConcurrency:             32,
+		RateLimitPPS:               30,
+		ScanProbeConcurrency:       4,
+		HealthConcurrencyEnabled:   true,
+		HealthConcurrency:          4,
+		RecoveryConcurrencyEnabled: true,
+		RecoveryConcurrency:        2,
+
+		ScanIntervalEnabled:       true,
+		ScanIntervalMin:           60,
+		LatencyMonitorIntervalSec: 10,
+		HealthIntervalSec:         60,
+		HealthFailures:            3,
+		FailThreshold:             3,
+		HealthFullSec:             30,
+		HealthMediumSec:           90,
+		HealthLightSec:            180,
+		RecoveryCooldownMin:       5,
+		RecoverySuccesses:         2,
+		SwitchScoreDelta:          15,
+		SwitchCooldownMin:         10,
+
+		ScoreWeights: ScoreWeightsConfig{
+			Bandwidth: 60,
+			Latency:   50,
+			Loss:      3,
+			Colo:      20,
+		},
+		SpeedTest: SpeedTestConfig{
+			Enabled:       false,
+			URL:           "https://speed.cloudflare.com/__down?bytes=2097152",
+			MinMbps:       2,
+			TimeoutSec:    15,
+			MaxCandidates: 8,
+			Concurrency:   1,
+		},
+		PostPoolSpeedTest: PostPoolSpeedTestConfig{
+			Enabled:                    true,
+			MinMbps:                    2,
+			TimeoutSec:                 15,
+			AutoBlacklist:              false,
+			ExemptEnabled:              true,
+			ExemptList:                 []string{},
+			ForceTestList:              []string{},
+			ExemptDirectPoolEnabled:    true,
+			ExemptLatencyFilterEnabled: true,
+			ExemptMaxLatencyMs:         500,
+			ExemptProbeMode:            "tcp",
+			ExemptLatencyConcurrency:   4,
+			ExemptRecoveryEvictEnabled: true,
+			ExemptRecoveryWindowHours:  24,
+			ExemptRecoveryMaxRatio:     0.5,
+			ExemptRecoveryMinSamples:   5,
+		},
+		BlacklistSpeedTest: BlacklistSpeedTestConfig{
+			Enabled:       true,
+			IntervalHours: 1,
+			TimeoutSec:    15,
+			Concurrency:   1,
+		},
+		IPBlacklist: []string{},
+
+		MinSpeedMbps:  2,
+		SpeedTestTopK: 8,
+		SpeedTestURL:  "https://speed.cloudflare.com/__down?bytes=2097152",
+	}
+}
+
 func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func normalizeProbeMode(mode, fallback string) string {
+	switch mode {
+	case "masque_tunnel", "tls_mtls", "tcp":
+		return mode
+	default:
+		return fallback
+	}
 }
 
 func (c *AppConfig) EnsureDefaults() {
@@ -215,60 +386,260 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Warp.TunnelMode == "" {
 		c.Warp.TunnelMode = "socks"
 	}
-	if c.Scanner.ScanIntervalMin <= 0 {
-		c.Scanner.ScanIntervalMin = 30
+
+	sc := &c.Scanner
+	// Migrate v1.0.x configs (SchemaVersion < 2) without clobbering future false toggles.
+	if sc.SchemaVersion < 2 {
+		sc.Enabled = true
+		sc.RandomIPs = true
+		sc.ScanIntervalEnabled = true
+		sc.HealthConcurrencyEnabled = true
+		sc.RecoveryConcurrencyEnabled = true
+		sc.PostPoolSpeedTest.Enabled = true
+		sc.PostPoolSpeedTest.ExemptEnabled = true
+		sc.PostPoolSpeedTest.ExemptDirectPoolEnabled = true
+		sc.PostPoolSpeedTest.ExemptLatencyFilterEnabled = true
+		sc.PostPoolSpeedTest.ExemptRecoveryEvictEnabled = true
+		sc.BlacklistSpeedTest.Enabled = true
+		if sc.MaxLatencyMs <= 0 && sc.MaxRTTMs > 0 {
+			sc.MaxLatencyMs = sc.MaxRTTMs
+		}
+		if sc.Concurrency <= 0 && sc.MaxConcurrency > 0 {
+			sc.Concurrency = sc.MaxConcurrency
+		}
+		if sc.HealthFailures <= 0 && sc.FailThreshold > 0 {
+			sc.HealthFailures = sc.FailThreshold
+		}
+		if sc.CheckURL == "" && sc.E2ETestURL != "" {
+			sc.CheckURL = sc.E2ETestURL
+		}
+		if sc.SpeedTest.URL == "" && sc.SpeedTestURL != "" {
+			sc.SpeedTest.URL = sc.SpeedTestURL
+		}
+		if sc.SpeedTest.MinMbps <= 0 && sc.MinSpeedMbps > 0 {
+			sc.SpeedTest.MinMbps = sc.MinSpeedMbps
+		}
+		if sc.PostPoolSpeedTest.MinMbps <= 0 && sc.MinSpeedMbps > 0 {
+			sc.PostPoolSpeedTest.MinMbps = sc.MinSpeedMbps
+		}
+		sc.SchemaVersion = 2
 	}
-	if c.Scanner.MaxConcurrency <= 0 {
-		c.Scanner.MaxConcurrency = 16
+
+	if sc.MaxCandidates <= 0 {
+		sc.MaxCandidates = 500
 	}
-	if c.Scanner.RateLimitPPS <= 0 {
-		c.Scanner.RateLimitPPS = 25
+	if sc.PoolSize <= 0 {
+		sc.PoolSize = 10
 	}
-	if c.Scanner.MaxRTTMs <= 0 {
-		c.Scanner.MaxRTTMs = 500
+	if sc.ValidIPCount <= 0 {
+		sc.ValidIPCount = 20
 	}
-	if c.Scanner.SpeedTestTopK <= 0 {
-		c.Scanner.SpeedTestTopK = 8
+	if sc.ValidIPCount < sc.PoolSize {
+		sc.ValidIPCount = sc.PoolSize
 	}
-	if c.Scanner.SwitchScoreDelta <= 0 {
-		c.Scanner.SwitchScoreDelta = 20
+	if sc.MinHealthyCount <= 0 {
+		sc.MinHealthyCount = 5
 	}
-	if c.Scanner.SwitchCooldownMin <= 0 {
-		c.Scanner.SwitchCooldownMin = 10
+	if sc.MinHealthyCount > sc.PoolSize {
+		sc.MinHealthyCount = sc.PoolSize
 	}
-	if c.Scanner.FailThreshold <= 0 {
-		c.Scanner.FailThreshold = 3
+
+	if sc.MaxLatencyMs <= 0 {
+		if sc.MaxRTTMs > 0 {
+			sc.MaxLatencyMs = sc.MaxRTTMs
+		} else {
+			sc.MaxLatencyMs = 500
+		}
 	}
-	if c.Scanner.HealthFullSec <= 0 {
-		c.Scanner.HealthFullSec = 30
+	sc.MaxRTTMs = sc.MaxLatencyMs
+
+	if sc.DialTimeoutMs <= 0 {
+		sc.DialTimeoutMs = 3000
 	}
-	if c.Scanner.HealthMediumSec <= 0 {
-		c.Scanner.HealthMediumSec = 90
+	if sc.ExpectedStatus <= 0 {
+		sc.ExpectedStatus = 200
 	}
-	if c.Scanner.HealthLightSec <= 0 {
-		c.Scanner.HealthLightSec = 180
+	if sc.CheckURL == "" {
+		if sc.E2ETestURL != "" {
+			sc.CheckURL = sc.E2ETestURL
+		} else {
+			sc.CheckURL = "https://www.cloudflare.com/cdn-cgi/trace"
+		}
 	}
-	if c.Scanner.E2ETestURL == "" {
-		c.Scanner.E2ETestURL = "https://www.cloudflare.com/cdn-cgi/trace"
+	sc.E2ETestURL = sc.CheckURL
+
+	sc.ScanProbeMode = normalizeProbeMode(sc.ScanProbeMode, "masque_tunnel")
+	sc.HealthProbeMode = normalizeProbeMode(sc.HealthProbeMode, "masque_tunnel")
+	sc.RecoveryProbeMode = normalizeProbeMode(sc.RecoveryProbeMode, "masque_tunnel")
+
+	if sc.Concurrency <= 0 {
+		if sc.MaxConcurrency > 0 {
+			sc.Concurrency = sc.MaxConcurrency
+		} else {
+			sc.Concurrency = 32
+		}
 	}
-	if c.Scanner.SpeedTestURL == "" {
-		c.Scanner.SpeedTestURL = "https://speed.cloudflare.com/__down?bytes=2097152"
+	sc.MaxConcurrency = sc.Concurrency
+
+	if sc.RateLimitPPS <= 0 {
+		sc.RateLimitPPS = 30
 	}
-	if c.Scanner.PreferredColos == nil {
-		c.Scanner.PreferredColos = []string{}
+	if sc.ScanProbeConcurrency <= 0 {
+		sc.ScanProbeConcurrency = 4
 	}
+	if sc.HealthConcurrency <= 0 {
+		sc.HealthConcurrency = 4
+	}
+	if sc.RecoveryConcurrency <= 0 {
+		sc.RecoveryConcurrency = 2
+	}
+
+	if sc.ScanIntervalMin <= 0 {
+		sc.ScanIntervalMin = 60
+	}
+	if sc.LatencyMonitorIntervalSec <= 0 {
+		sc.LatencyMonitorIntervalSec = 10
+	}
+	if sc.HealthIntervalSec <= 0 {
+		sc.HealthIntervalSec = 60
+	}
+	if sc.HealthFailures <= 0 {
+		if sc.FailThreshold > 0 {
+			sc.HealthFailures = sc.FailThreshold
+		} else {
+			sc.HealthFailures = 3
+		}
+	}
+	sc.FailThreshold = sc.HealthFailures
+
+	if sc.HealthFullSec <= 0 {
+		sc.HealthFullSec = 30
+	}
+	if sc.HealthMediumSec <= 0 {
+		sc.HealthMediumSec = 90
+	}
+	if sc.HealthLightSec <= 0 {
+		sc.HealthLightSec = 180
+	}
+	if sc.RecoveryCooldownMin <= 0 {
+		sc.RecoveryCooldownMin = 5
+	}
+	if sc.RecoverySuccesses <= 0 {
+		sc.RecoverySuccesses = 2
+	}
+	if sc.SwitchScoreDelta <= 0 {
+		sc.SwitchScoreDelta = 15
+	}
+	if sc.SwitchCooldownMin <= 0 {
+		sc.SwitchCooldownMin = 10
+	}
+
+	if sc.ScoreWeights.Bandwidth <= 0 {
+		sc.ScoreWeights.Bandwidth = 60
+	}
+	if sc.ScoreWeights.Latency <= 0 {
+		sc.ScoreWeights.Latency = 50
+	}
+	if sc.ScoreWeights.Loss <= 0 {
+		sc.ScoreWeights.Loss = 3
+	}
+	if sc.ScoreWeights.Colo <= 0 {
+		sc.ScoreWeights.Colo = 20
+	}
+
+	if sc.SpeedTest.URL == "" {
+		if sc.SpeedTestURL != "" {
+			sc.SpeedTest.URL = sc.SpeedTestURL
+		} else {
+			sc.SpeedTest.URL = "https://speed.cloudflare.com/__down?bytes=2097152"
+		}
+	}
+	sc.SpeedTestURL = sc.SpeedTest.URL
+	if sc.SpeedTest.MinMbps <= 0 {
+		sc.SpeedTest.MinMbps = 2
+	}
+	if sc.SpeedTest.TimeoutSec <= 0 {
+		sc.SpeedTest.TimeoutSec = 15
+	}
+	if sc.SpeedTest.MaxCandidates <= 0 {
+		if sc.SpeedTestTopK > 0 {
+			sc.SpeedTest.MaxCandidates = sc.SpeedTestTopK
+		} else {
+			sc.SpeedTest.MaxCandidates = 8
+		}
+	}
+	sc.SpeedTestTopK = sc.SpeedTest.MaxCandidates
+	if sc.SpeedTest.Concurrency < 1 {
+		sc.SpeedTest.Concurrency = 1
+	} else if sc.SpeedTest.Concurrency > 3 {
+		sc.SpeedTest.Concurrency = 3
+	}
+
+	if sc.PostPoolSpeedTest.MinMbps <= 0 {
+		sc.PostPoolSpeedTest.MinMbps = 2
+	}
+	sc.MinSpeedMbps = sc.PostPoolSpeedTest.MinMbps
+	if sc.PostPoolSpeedTest.TimeoutSec <= 0 {
+		sc.PostPoolSpeedTest.TimeoutSec = 15
+	}
+	if sc.PostPoolSpeedTest.ExemptMaxLatencyMs <= 0 {
+		sc.PostPoolSpeedTest.ExemptMaxLatencyMs = 500
+	}
+	sc.PostPoolSpeedTest.ExemptProbeMode = normalizeProbeMode(sc.PostPoolSpeedTest.ExemptProbeMode, "tcp")
+	if sc.PostPoolSpeedTest.ExemptLatencyConcurrency <= 0 {
+		sc.PostPoolSpeedTest.ExemptLatencyConcurrency = 4
+	}
+	if sc.PostPoolSpeedTest.ExemptRecoveryWindowHours <= 0 {
+		sc.PostPoolSpeedTest.ExemptRecoveryWindowHours = 24
+	}
+	if sc.PostPoolSpeedTest.ExemptRecoveryMaxRatio <= 0 || sc.PostPoolSpeedTest.ExemptRecoveryMaxRatio > 1 {
+		sc.PostPoolSpeedTest.ExemptRecoveryMaxRatio = 0.5
+	}
+	if sc.PostPoolSpeedTest.ExemptRecoveryMinSamples <= 0 {
+		sc.PostPoolSpeedTest.ExemptRecoveryMinSamples = 5
+	}
+
+	if sc.BlacklistSpeedTest.IntervalHours <= 0 {
+		sc.BlacklistSpeedTest.IntervalHours = 1
+	}
+	if sc.BlacklistSpeedTest.TimeoutSec <= 0 {
+		sc.BlacklistSpeedTest.TimeoutSec = 15
+	}
+	if sc.BlacklistSpeedTest.Concurrency < 1 {
+		sc.BlacklistSpeedTest.Concurrency = 1
+	} else if sc.BlacklistSpeedTest.Concurrency > 2 {
+		sc.BlacklistSpeedTest.Concurrency = 2
+	}
+
+	sc.Colos = NormalizeStringSlice(sc.Colos, true)
+	sc.ExcludeColos = NormalizeStringSlice(sc.ExcludeColos, true)
+	sc.PreferredColos = NormalizeStringSlice(sc.PreferredColos, true)
+	sc.NormalizeScannerLists()
+}
+
+// NormalizeScannerLists applies mutual exclusivity (ip_blacklist > force_test_list > exempt_list)
+// and canonicalizes all IP/CIDR list entries in place.
+func (sc *ScannerConfig) NormalizeScannerLists() {
+	bl, ft, ex := NormalizeThreeLists(
+		sc.IPBlacklist,
+		sc.PostPoolSpeedTest.ForceTestList,
+		sc.PostPoolSpeedTest.ExemptList,
+	)
+	sc.IPBlacklist = bl
+	sc.PostPoolSpeedTest.ForceTestList = ft
+	sc.PostPoolSpeedTest.ExemptList = ex
 }
 
 func Load(path string) (*AppConfig, error) {
 	if path == "" {
 		path = DefaultConfigPath
 	}
-	cfg := Default()
-	cfg.path = path
 
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			cfg := Default()
+			cfg.path = path
 			if err := cfg.SetWebPassword("admin"); err != nil {
 				return nil, err
 			}
@@ -277,10 +648,10 @@ func Load(path string) (*AppConfig, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	if err := json.Unmarshal(data, cfg); err != nil {
+	cfg := &AppConfig{path: path}
+	if err := json.Unmarshal(data, &cfg.ConfigData); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.path = path
 	cfg.EnsureDefaults()
 	return cfg, nil
 }
@@ -339,7 +710,12 @@ func (c *AppConfig) Snapshot() ConfigData {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	cp := c.ConfigData
+	cp.Scanner.Colos = append([]string(nil), c.Scanner.Colos...)
+	cp.Scanner.ExcludeColos = append([]string(nil), c.Scanner.ExcludeColos...)
 	cp.Scanner.PreferredColos = append([]string(nil), c.Scanner.PreferredColos...)
+	cp.Scanner.IPBlacklist = append([]string(nil), c.Scanner.IPBlacklist...)
+	cp.Scanner.PostPoolSpeedTest.ExemptList = append([]string(nil), c.Scanner.PostPoolSpeedTest.ExemptList...)
+	cp.Scanner.PostPoolSpeedTest.ForceTestList = append([]string(nil), c.Scanner.PostPoolSpeedTest.ForceTestList...)
 	return cp
 }
 

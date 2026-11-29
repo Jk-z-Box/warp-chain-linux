@@ -98,6 +98,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/scanner/start", auth(s.handleScannerStart))
 	mux.HandleFunc("POST /api/scanner/stop", auth(s.handleScannerStop))
 	mux.HandleFunc("POST /api/scanner/find-sni", auth(s.handleFindSNI))
+	mux.HandleFunc("GET /api/pool", auth(s.handleGetPool))
+	mux.HandleFunc("PUT /api/scanner/lists", auth(s.handlePutScannerLists))
+	mux.HandleFunc("POST /api/scanner/lists/clear", auth(s.handleClearScannerLists))
+	mux.HandleFunc("POST /api/scanner/post-speedtest", auth(s.handlePostPoolSpeedTest))
 	mux.HandleFunc("GET /api/switch-events", auth(s.handleSwitchEvents))
 
 	mux.HandleFunc("GET /api/outbounds", auth(s.handleListOutbounds))
@@ -738,6 +742,72 @@ func (s *Server) handleSwitchEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, evs)
 }
 
+func (s *Server) handleGetPool(w http.ResponseWriter, r *http.Request) {
+	healthy, exempt, cooldown, stats := s.monitor.PoolSnapshot()
+	if healthy == nil {
+		healthy = []store.Endpoint{}
+	}
+	if exempt == nil {
+		exempt = []store.Endpoint{}
+	}
+	if cooldown == nil {
+		cooldown = []store.Endpoint{}
+	}
+	snap := s.cfg.Snapshot()
+	writeJSON(w, 200, map[string]any{
+		"healthy_pool":  healthy,
+		"exempt_pool":   exempt,
+		"cooldown_pool": cooldown,
+		"stats":         stats,
+		"lists": map[string]any{
+			"ip_blacklist":    snap.Scanner.IPBlacklist,
+			"force_test_list": snap.Scanner.PostPoolSpeedTest.ForceTestList,
+			"exempt_list":     snap.Scanner.PostPoolSpeedTest.ExemptList,
+		},
+	})
+}
+
+func (s *Server) handlePutScannerLists(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IPBlacklist   []string `json:"ip_blacklist"`
+		ForceTestList []string `json:"force_test_list"`
+		ExemptList    []string `json:"exempt_list"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, 400, "invalid body")
+		return
+	}
+	evicted, bl, ft, ex, err := s.monitor.ApplyListsNow(r.Context(), req.IPBlacklist, req.ForceTestList, req.ExemptList)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":              true,
+		"evicted":         evicted,
+		"ip_blacklist":    bl,
+		"force_test_list": ft,
+		"exempt_list":     ex,
+	})
+}
+
+func (s *Server) handleClearScannerLists(w http.ResponseWriter, r *http.Request) {
+	if err := s.monitor.ClearAllLists(r.Context()); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePostPoolSpeedTest(w http.ResponseWriter, r *http.Request) {
+	started, err := s.monitor.TriggerPostPoolSpeedTest()
+	if err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"started": started})
+}
+
 // --- Outbounds ---
 
 func (s *Server) handleListOutbounds(w http.ResponseWriter, r *http.Request) {
@@ -1116,6 +1186,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		c.Warp.UDPTimeoutSec = incoming.Warp.UDPTimeoutSec
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
+		incoming.Scanner.SchemaVersion = 2
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {
@@ -1127,6 +1198,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	s.monitor.OnConfigUpdated(r.Context())
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

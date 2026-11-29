@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,18 @@ type warpscoutEndpoint struct {
 	TunPingMs   *float64 `json:"tun_ping_ms"`
 	LossPct     *float64 `json:"loss_pct"`
 	SpeedMbps   *float64 `json:"speed_mbps"`
+}
+
+type WarpscoutOptions struct {
+	Proto        string // masque | masque-h2
+	SNI          string
+	IPv6         bool
+	WithSpeed    bool
+	Target       string // comma-separated IPs or CIDRs
+	Port         int    // if > 0, passes -port N
+	TunnelJobs   int    // -jt
+	TimeoutSec   int    // -t
+	SamplePerNet int    // -n
 }
 
 // ParseWarpscoutLine parses a single NDJSON line from `warpscout scan -stream-json`.
@@ -109,25 +122,25 @@ func ParseWarpscoutLine(line, transport, sni string, cfg config.ConfigData) (eve
 	}
 }
 
-// RunWarpscoutScan invokes vernette/warpscout with -stream-json when available to discover
-// and validate MASQUE (H3 & H2) endpoints with real inside-tunnel metrics.
-func RunWarpscoutScan(
+// RunWarpscoutScanWithOpts invokes vernette/warpscout with -stream-json to validate MASQUE endpoints.
+func RunWarpscoutScanWithOpts(
 	ctx context.Context,
 	cfg config.ConfigData,
 	bus *logbus.Bus,
-	proto string, // masque | masque-h2
-	sni string,
-	ipv6 bool,
-	withSpeed bool,
-	customTarget string,
+	opts WarpscoutOptions,
 	onProgress func(phase string, done, total int),
 	onResult func(store.Endpoint),
 ) error {
 	if _, err := os.Stat(cfg.Paths.WarpscoutBin); err != nil {
 		return fmt.Errorf("warpscout binary not found at %s: %w", cfg.Paths.WarpscoutBin, err)
 	}
+	sni := opts.SNI
 	if sni == "" {
 		sni = cfg.Warp.DefaultSNI
+	}
+	proto := opts.Proto
+	if proto == "" {
+		proto = "masque-h2"
 	}
 
 	workDir := filepath.Join(cfg.Paths.DataDir, "warpscout")
@@ -145,20 +158,32 @@ func RunWarpscoutScan(
 				"HTTPS_PROXY="+cfg.Network.BootstrapProxy,
 			)
 		}
-		if out, err := regCmd.CombinedOutput(); err != nil {
+		if out, err := regCmd.CombinedOutput(); err != nil && bus != nil {
 			bus.Warnf("scanner", "warpscout register warning: %v (%s)", err, string(out))
 		}
 	}
 
-	args := []string{"scan", "-p", proto, "-P", "-stream-json", "-no-report", "-masque-sni", sni}
-	if ipv6 {
+	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "4", "-stream-json", "-no-report", "-masque-sni", sni}
+	if opts.IPv6 {
 		args = append(args, "-6")
 	}
-	if withSpeed {
+	if opts.WithSpeed {
 		args = append(args, "-speed")
 	}
-	if customTarget != "" {
-		args = append(args, "-target", customTarget)
+	if opts.Target != "" {
+		args = append(args, "-target", opts.Target)
+	}
+	if opts.Port > 0 {
+		args = append(args, "-port", strconv.Itoa(opts.Port))
+	}
+	if opts.TunnelJobs > 0 {
+		args = append(args, "-jt", strconv.Itoa(opts.TunnelJobs))
+	}
+	if opts.TimeoutSec > 0 {
+		args = append(args, "-t", strconv.Itoa(opts.TimeoutSec))
+	}
+	if opts.SamplePerNet > 0 {
+		args = append(args, "-n", strconv.Itoa(opts.SamplePerNet))
 	}
 
 	cmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, args...)
@@ -180,7 +205,7 @@ func RunWarpscoutScan(
 		defer stderr.Close()
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			if txt := sc.Text(); txt != "" {
+			if txt := sc.Text(); txt != "" && bus != nil {
 				bus.Infof("scanner", "[warpscout] %s", txt)
 			}
 		}
@@ -209,13 +234,44 @@ func RunWarpscoutScan(
 				onResult(*ep)
 			}
 		case "error":
-			if errMsg != "" {
+			if errMsg != "" && bus != nil {
 				bus.Warnf("scanner", "warpscout error: %s", errMsg)
 			}
 		}
 	}
 
 	return cmd.Wait()
+}
+
+// RunWarpscoutScan invokes RunWarpscoutScanWithOpts for full default pool scans.
+func RunWarpscoutScan(
+	ctx context.Context,
+	cfg config.ConfigData,
+	bus *logbus.Bus,
+	proto string, // masque | masque-h2
+	sni string,
+	ipv6 bool,
+	withSpeed bool,
+	customTarget string,
+	onProgress func(phase string, done, total int),
+	onResult func(store.Endpoint),
+) error {
+	timeoutSec := (cfg.Scanner.DialTimeoutMs + 999) / 1000
+	if timeoutSec < 2 {
+		timeoutSec = 2
+	}
+	if timeoutSec > 8 {
+		timeoutSec = 8
+	}
+	return RunWarpscoutScanWithOpts(ctx, cfg, bus, WarpscoutOptions{
+		Proto:      proto,
+		SNI:        sni,
+		IPv6:       ipv6,
+		WithSpeed:  withSpeed,
+		Target:     customTarget,
+		TunnelJobs: cfg.Scanner.ScanProbeConcurrency,
+		TimeoutSec: timeoutSec,
+	}, onProgress, onResult)
 }
 
 // FindWorkingSNI invokes `warpscout find-sni` to discover an unblocked MASQUE SNI on filtering networks.
@@ -258,7 +314,7 @@ func ProbeTCP1RTT(ctx context.Context, ip string, port int, timeout time.Duratio
 	return rtt, nil
 }
 
-// ProbeTLSHandshake performs a rate-limited TCP + TLS ALPN h2 handshake to verify H2 MASQUE support.
+// ProbeTLSHandshake performs a TCP + TLS ALPN h2 handshake to verify H2 MASQUE TLS readiness.
 func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, timeout time.Duration) (float64, error) {
 	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	start := time.Now()
@@ -285,8 +341,7 @@ func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, tim
 }
 
 // ProbeThroughSocks verifies real HTTP/HTTPS traffic through a running usque SOCKS5 port
-// using a keep-alive connection so the returned rttMs reflects steady-state 1-RTT latency
-// inside the tunnel rather than multi-RTT cold-start TLS handshake overhead.
+// using a keep-alive connection so the returned rttMs reflects steady-state 1-RTT latency.
 func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs float64, colo, exitIP, loc string, err error) {
 	if traceURL == "" {
 		traceURL = "https://www.cloudflare.com/cdn-cgi/trace"
@@ -314,7 +369,6 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 		Transport: tr,
 	}
 
-	// Request #1: establish/warm MASQUE + TLS session and parse trace info
 	start1 := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
@@ -349,7 +403,6 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 		}
 	}
 
-	// Requests #2 and #3: reuse keep-alive connection on the same Cloudflare edge to measure true 1-RTT inside tunnel
 	var samples []float64
 	for i := 0; i < 2 && ctx.Err() == nil; i++ {
 		s := time.Now()
@@ -370,19 +423,100 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 
 	if len(samples) > 0 {
 		sort.Float64s(samples)
-		rttMs = samples[0] // lowest warm keep-alive 1-RTT sample
+		rttMs = samples[0]
 	} else {
 		rttMs = coldRTT
 	}
 	return rttMs, colo, exitIP, loc, nil
 }
 
+// ProbeEndpointByMode probes a single endpoint according to the stage probe mode:
+// "masque_tunnel" (warpscout single-target or active SOCKS), "tls_mtls", or "tcp".
+func ProbeEndpointByMode(
+	ctx context.Context,
+	cfg config.ConfigData,
+	mode string,
+	ep store.Endpoint,
+	activeSocksForEP string,
+) (rttMs float64, colo, exitIP, loc string, lossPct float64, err error) {
+	if activeSocksForEP != "" {
+		r, c, ip, l, pErr := ProbeThroughSocks(ctx, activeSocksForEP, cfg.Scanner.CheckURL)
+		return r, c, ip, l, 0, pErr
+	}
+
+	timeout := time.Duration(cfg.Scanner.DialTimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	switch mode {
+	case "tcp":
+		r, pErr := ProbeTCP1RTT(ctx, ep.IP, ep.Port, timeout)
+		return r, ep.Colo, "", ep.SeenAs, 0, pErr
+	case "tls_mtls":
+		if ep.Transport == "h2" {
+			sni := ep.SNI
+			if sni == "" {
+				sni = cfg.Warp.DefaultSNI
+			}
+			r, pErr := ProbeTLSHandshake(ctx, ep.IP, ep.Port, sni, timeout)
+			return r, ep.Colo, "", ep.SeenAs, 0, pErr
+		}
+		r, pErr := ProbeTCP1RTT(ctx, ep.IP, ep.Port, timeout)
+		return r, ep.Colo, "", ep.SeenAs, 0, pErr
+	default: // "masque_tunnel"
+		if _, statErr := os.Stat(cfg.Paths.WarpscoutBin); statErr == nil {
+			proto := "masque-h2"
+			if ep.Transport == "h3" {
+				proto = "masque"
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+			defer cancel()
+			var matched *store.Endpoint
+			var mu sync.Mutex
+			_ = RunWarpscoutScanWithOpts(pCtx, cfg, nil, WarpscoutOptions{
+				Proto:      proto,
+				SNI:        ep.SNI,
+				IPv6:       ep.IPVersion == 6,
+				Target:     ep.IP,
+				Port:       ep.Port,
+				TunnelJobs: 1,
+				TimeoutSec: 3,
+			}, nil, func(res store.Endpoint) {
+				mu.Lock()
+				if res.IP == ep.IP && (res.Port == ep.Port || ep.Port == 0) && res.TunRTTMs > 0 {
+					cp := res
+					matched = &cp
+				}
+				mu.Unlock()
+			})
+			if matched != nil {
+				return matched.TunRTTMs, matched.Colo, "", matched.SeenAs, matched.LossPct, nil
+			}
+			return 0, "", "", "", 100, fmt.Errorf("masque_tunnel probe returned no healthy tunnel for %s:%d", ep.IP, ep.Port)
+		}
+		// Fallback if warpscout binary is unavailable in test environments
+		if ep.Transport == "h2" {
+			r, pErr := ProbeTLSHandshake(ctx, ep.IP, ep.Port, ep.SNI, timeout)
+			return r, ep.Colo, "", ep.SeenAs, 0, pErr
+		}
+		return 0, "", "", "", 100, fmt.Errorf("warpscout unavailable for %s:%d probe", ep.IP, ep.Port)
+	}
+}
+
 // MeasureSpeedThroughSocks downloads a small payload (default 2MB) through the WARP SOCKS5 port.
 func MeasureSpeedThroughSocks(ctx context.Context, socksAddr, speedURL string) (float64, error) {
+	return MeasureSpeedThroughSocksWithTimeout(ctx, socksAddr, speedURL, 15*time.Second)
+}
+
+func MeasureSpeedThroughSocksWithTimeout(ctx context.Context, socksAddr, speedURL string, timeout time.Duration) (float64, error) {
 	if speedURL == "" {
 		speedURL = "https://speed.cloudflare.com/__down?bytes=2097152"
 	}
-	client := NewHTTPClient(socksAddr, "", 15*time.Second)
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	client := NewHTTPClient(socksAddr, "", timeout)
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedURL, nil)
 	if err != nil {

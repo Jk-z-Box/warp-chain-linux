@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -82,6 +83,12 @@ func (s *Store) migrate() error {
 			cooldown_until INTEGER NOT NULL DEFAULT 0,
 			last_checked_at INTEGER NOT NULL DEFAULT 0,
 			source_id INTEGER NOT NULL DEFAULT 0,
+			in_pool INTEGER NOT NULL DEFAULT 0,
+			pool_role TEXT NOT NULL DEFAULT '',
+			recovery_successes INTEGER NOT NULL DEFAULT 0,
+			exempt_samples INTEGER NOT NULL DEFAULT 0,
+			exempt_cooldowns INTEGER NOT NULL DEFAULT 0,
+			exempt_window_start INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(ip, port, transport, sni)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_endpoints_status_score ON endpoints(status, score DESC);`,
@@ -154,6 +161,23 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate sqlite: %w", err)
 		}
 	}
+
+	alterCols := []string{
+		`ALTER TABLE endpoints ADD COLUMN in_pool INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE endpoints ADD COLUMN pool_role TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE endpoints ADD COLUMN recovery_successes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE endpoints ADD COLUMN exempt_samples INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE endpoints ADD COLUMN exempt_cooldowns INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE endpoints ADD COLUMN exempt_window_start INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range alterCols {
+		if _, err := s.db.Exec(stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("alter endpoints: %w", err)
+			}
+		}
+	}
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_endpoints_pool ON endpoints(in_pool, pool_role, score DESC)`)
 	return nil
 }
 
@@ -351,6 +375,30 @@ func (s *Store) DeleteSource(id int64) error {
 
 // --- Endpoints ---
 
+const endpointSelectCols = `id, ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id, in_pool, pool_role, recovery_successes, exempt_samples, exempt_cooldowns, exempt_window_start`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanEndpoint(sc rowScanner) (Endpoint, error) {
+	var ep Endpoint
+	var pinned, inPool int
+	err := sc.Scan(
+		&ep.ID, &ep.IP, &ep.Port, &ep.IPVersion, &ep.Transport, &ep.SNI, &ep.Colo, &ep.Country, &ep.SeenAs,
+		&ep.RTTMs, &ep.TunRTTMs, &ep.LossPct, &ep.JitterMs, &ep.SpeedMbps, &ep.E2ERTTMs, &ep.Score,
+		&ep.CheckTier, &ep.Status, &pinned, &ep.FailCount, &ep.SuccessStreak, &ep.CooldownUntil,
+		&ep.LastCheckedAt, &ep.SourceID, &inPool, &ep.PoolRole, &ep.RecoverySuccesses,
+		&ep.ExemptSamples, &ep.ExemptCooldowns, &ep.ExemptWindowStart,
+	)
+	if err != nil {
+		return ep, err
+	}
+	ep.Pinned = pinned == 1
+	ep.InPool = inPool == 1
+	return ep, nil
+}
+
 func (s *Store) UpsertEndpoint(ep *Endpoint) error {
 	if ep.SNI == "" {
 		ep.SNI = "consumer-masque.cloudflareclient.com"
@@ -362,8 +410,8 @@ func (s *Store) UpsertEndpoint(ep *Endpoint) error {
 		ep.Status = "candidate"
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO endpoints(ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO endpoints(ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id, in_pool, pool_role, recovery_successes, exempt_samples, exempt_cooldowns, exempt_window_start)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(ip, port, transport, sni) DO UPDATE SET
 			colo = CASE WHEN excluded.colo != '' THEN excluded.colo ELSE endpoints.colo END,
 			country = CASE WHEN excluded.country != '' THEN excluded.country ELSE endpoints.country END,
@@ -381,12 +429,19 @@ func (s *Store) UpsertEndpoint(ep *Endpoint) error {
 		ep.RTTMs, ep.TunRTTMs, ep.LossPct, ep.JitterMs, ep.SpeedMbps, ep.E2ERTTMs, ep.Score,
 		ep.CheckTier, ep.Status, boolToInt(ep.Pinned), ep.FailCount, ep.SuccessStreak,
 		ep.CooldownUntil, ep.LastCheckedAt, ep.SourceID,
+		boolToInt(ep.InPool), ep.PoolRole, ep.RecoverySuccesses,
+		ep.ExemptSamples, ep.ExemptCooldowns, ep.ExemptWindowStart,
 	)
 	if err != nil {
 		return err
 	}
-	row := s.db.QueryRow(`SELECT id FROM endpoints WHERE ip=? AND port=? AND transport=? AND sni=?`, ep.IP, ep.Port, ep.Transport, ep.SNI)
-	return row.Scan(&ep.ID)
+	row := s.db.QueryRow(`SELECT `+endpointSelectCols+` FROM endpoints WHERE ip=? AND port=? AND transport=? AND sni=?`, ep.IP, ep.Port, ep.Transport, ep.SNI)
+	fresh, err := scanEndpoint(row)
+	if err != nil {
+		return err
+	}
+	*ep = fresh
+	return nil
 }
 
 func (s *Store) SaveEndpointMetrics(ep *Endpoint) error {
@@ -394,20 +449,29 @@ func (s *Store) SaveEndpointMetrics(ep *Endpoint) error {
 		UPDATE endpoints SET
 			colo=?, country=?, seen_as=?, rtt_ms=?, tun_rtt_ms=?, loss_pct=?, jitter_ms=?,
 			speed_mbps=?, e2e_rtt_ms=?, score=?, check_tier=?, status=?, pinned=?,
-			fail_count=?, success_streak=?, cooldown_until=?, last_checked_at=?
+			fail_count=?, success_streak=?, cooldown_until=?, last_checked_at=?,
+			in_pool=?, pool_role=?, recovery_successes=?, exempt_samples=?, exempt_cooldowns=?, exempt_window_start=?
 		WHERE id=?
 	`,
 		ep.Colo, ep.Country, ep.SeenAs, ep.RTTMs, ep.TunRTTMs, ep.LossPct, ep.JitterMs,
 		ep.SpeedMbps, ep.E2ERTTMs, ep.Score, ep.CheckTier, ep.Status, boolToInt(ep.Pinned),
-		ep.FailCount, ep.SuccessStreak, ep.CooldownUntil, ep.LastCheckedAt, ep.ID,
+		ep.FailCount, ep.SuccessStreak, ep.CooldownUntil, ep.LastCheckedAt,
+		boolToInt(ep.InPool), ep.PoolRole, ep.RecoverySuccesses,
+		ep.ExemptSamples, ep.ExemptCooldowns, ep.ExemptWindowStart, ep.ID,
 	)
 	return err
 }
 
 func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) ([]Endpoint, error) {
-	query := `SELECT id, ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id FROM endpoints WHERE 1=1`
+	query := `SELECT ` + endpointSelectCols + ` FROM endpoints WHERE 1=1`
 	var args []any
-	if statusFilter != "" && statusFilter != "all" {
+	switch statusFilter {
+	case "", "all":
+	case "in_pool":
+		query += ` AND in_pool=1 AND status NOT IN ('banned','cooldown')`
+	case "exempt":
+		query += ` AND in_pool=1 AND pool_role='exempt' AND status NOT IN ('banned','cooldown')`
+	default:
 		query += ` AND status=?`
 		args = append(args, statusFilter)
 	}
@@ -415,7 +479,7 @@ func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) (
 		query += ` AND transport=?`
 		args = append(args, transportFilter)
 	}
-	query += ` ORDER BY pinned DESC, CASE status WHEN 'active' THEN 0 WHEN 'standby' THEN 1 WHEN 'candidate' THEN 2 WHEN 'cooldown' THEN 3 ELSE 4 END ASC, score DESC, tun_rtt_ms ASC, id ASC`
+	query += ` ORDER BY pinned DESC, in_pool DESC, CASE status WHEN 'active' THEN 0 WHEN 'standby' THEN 1 WHEN 'candidate' THEN 2 WHEN 'cooldown' THEN 3 ELSE 4 END ASC, score DESC, tun_rtt_ms ASC, id ASC`
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
@@ -426,35 +490,74 @@ func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) (
 	defer rows.Close()
 	var out []Endpoint
 	for rows.Next() {
-		var ep Endpoint
-		var pinned int
-		if err := rows.Scan(
-			&ep.ID, &ep.IP, &ep.Port, &ep.IPVersion, &ep.Transport, &ep.SNI, &ep.Colo, &ep.Country, &ep.SeenAs,
-			&ep.RTTMs, &ep.TunRTTMs, &ep.LossPct, &ep.JitterMs, &ep.SpeedMbps, &ep.E2ERTTMs, &ep.Score,
-			&ep.CheckTier, &ep.Status, &pinned, &ep.FailCount, &ep.SuccessStreak, &ep.CooldownUntil,
-			&ep.LastCheckedAt, &ep.SourceID,
-		); err != nil {
+		ep, err := scanEndpoint(rows)
+		if err != nil {
 			return nil, err
 		}
-		ep.Pinned = pinned == 1
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllEndpoints() ([]Endpoint, error) {
+	return s.ListEndpoints("all", "all", 0)
+}
+
+func (s *Store) ListPoolEndpoints() ([]Endpoint, error) {
+	return s.ListEndpoints("in_pool", "all", 0)
+}
+
+func (s *Store) ListCooldownEndpoints() ([]Endpoint, error) {
+	query := `SELECT ` + endpointSelectCols + ` FROM endpoints WHERE status='cooldown' ORDER BY cooldown_until ASC, id ASC`
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Endpoint
+	for rows.Next() {
+		ep, err := scanEndpoint(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ClearRegularPoolFlags() error {
+	_, err := s.db.Exec(`UPDATE endpoints SET in_pool=0, pool_role='' WHERE pool_role='pool'`)
+	return err
+}
+
+func (s *Store) SetEndpointPoolState(id int64, inPool bool, role string) error {
+	_, err := s.db.Exec(`UPDATE endpoints SET in_pool=?, pool_role=? WHERE id=?`, boolToInt(inPool), role, id)
+	return err
+}
+
+func (s *Store) FindEndpointByIP(ip string) ([]Endpoint, error) {
+	rows, err := s.db.Query(`SELECT `+endpointSelectCols+` FROM endpoints WHERE ip=? ORDER BY port ASC, transport ASC`, ip)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Endpoint
+	for rows.Next() {
+		ep, err := scanEndpoint(rows)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, ep)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) GetEndpoint(id int64) (*Endpoint, error) {
-	row := s.db.QueryRow(`SELECT id, ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id FROM endpoints WHERE id=?`, id)
-	var ep Endpoint
-	var pinned int
-	if err := row.Scan(
-		&ep.ID, &ep.IP, &ep.Port, &ep.IPVersion, &ep.Transport, &ep.SNI, &ep.Colo, &ep.Country, &ep.SeenAs,
-		&ep.RTTMs, &ep.TunRTTMs, &ep.LossPct, &ep.JitterMs, &ep.SpeedMbps, &ep.E2ERTTMs, &ep.Score,
-		&ep.CheckTier, &ep.Status, &pinned, &ep.FailCount, &ep.SuccessStreak, &ep.CooldownUntil,
-		&ep.LastCheckedAt, &ep.SourceID,
-	); err != nil {
+	row := s.db.QueryRow(`SELECT `+endpointSelectCols+` FROM endpoints WHERE id=?`, id)
+	ep, err := scanEndpoint(row)
+	if err != nil {
 		return nil, err
 	}
-	ep.Pinned = pinned == 1
 	return &ep, nil
 }
 
@@ -464,8 +567,17 @@ func (s *Store) DeleteEndpoint(id int64) error {
 }
 
 func (s *Store) SetEndpointStatus(id int64, status string, pinned *bool) error {
+	clearPool := status == "banned" || status == "cooldown"
 	if pinned != nil {
+		if clearPool {
+			_, err := s.db.Exec(`UPDATE endpoints SET status=?, pinned=?, in_pool=0, pool_role='' WHERE id=?`, status, boolToInt(*pinned), id)
+			return err
+		}
 		_, err := s.db.Exec(`UPDATE endpoints SET status=?, pinned=? WHERE id=?`, status, boolToInt(*pinned), id)
+		return err
+	}
+	if clearPool {
+		_, err := s.db.Exec(`UPDATE endpoints SET status=?, in_pool=0, pool_role='' WHERE id=?`, status, id)
 		return err
 	}
 	_, err := s.db.Exec(`UPDATE endpoints SET status=? WHERE id=?`, status, id)

@@ -35,6 +35,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .grid { display: grid; gap: 14px; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .grid-4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .flex { display: flex; align-items: center; }
 .between { justify-content: space-between; }

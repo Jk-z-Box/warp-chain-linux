@@ -9,7 +9,7 @@ const loginUser = ref('admin')
 const loginPass = ref('')
 const loginErr = ref('')
 
-const tab = ref<'dashboard' | 'endpoints' | 'outbounds' | 'inbounds' | 'settings'>('dashboard')
+const tab = ref<'dashboard' | 'endpoints' | 'strategy' | 'outbounds' | 'inbounds' | 'settings'>('dashboard')
 const toastMsg = ref('')
 let toastTimer: any = null
 function notify(msg: string) {
@@ -81,6 +81,28 @@ const warpLicense = ref('')
 const passForm = ref({ old_password: '', new_password: '', cli_password: '' })
 const updateInfo = ref<any>(null)
 
+// Strategy & 3-list text bindings
+const colosText = ref('')
+const excludeColosText = ref('')
+const preferredColosText = ref('')
+const blacklistText = ref('')
+const forceTestText = ref('')
+const exemptText = ref('')
+
+function splitListText(txt: string): string[] {
+  return txt.split(/[\n,\s]+/).map(s => s.trim()).filter(Boolean)
+}
+
+function syncStrategyTexts(cfg: any) {
+  const sc = cfg?.scanner || {}
+  colosText.value = (sc.colos || []).join(', ')
+  excludeColosText.value = (sc.exclude_colos || []).join(', ')
+  preferredColosText.value = (sc.preferred_colos || []).join(', ')
+  blacklistText.value = (sc.ip_blacklist || []).join('\n')
+  forceTestText.value = (sc.post_pool_speed_test?.force_test_list || []).join('\n')
+  exemptText.value = (sc.post_pool_speed_test?.exempt_list || []).join('\n')
+}
+
 let ws: WebSocket | null = null
 
 async function doLogin() {
@@ -126,6 +148,7 @@ async function loadAll() {
     groups.value = grps
     inbounds.value = ins
     sysConfig.value = cfg
+    syncStrategyTexts(cfg)
   } catch (e: any) {
     notify(e.message)
   }
@@ -183,6 +206,13 @@ function connectWS() {
         if (logs.value.length > 300) logs.value.shift()
       } else if (msg.type === 'scan_progress') {
         if (status.value?.runtime) status.value.runtime.scan = msg.scan
+      } else if (msg.type === 'post_speedtest') {
+        if (status.value?.runtime?.pool) {
+          status.value.runtime.pool.post_speed_running = true
+          status.value.runtime.pool.post_speed_done = msg.done
+          status.value.runtime.pool.post_speed_total = msg.total
+          status.value.runtime.pool.post_speed_target = msg.target
+        }
       } else if (msg.type === 'endpoint_update') {
         upsertLiveEndpoint(msg.endpoint)
         if (status.value?.runtime?.active_endpoint && msg.endpoint?.id === status.value.runtime.active_endpoint.id) {
@@ -553,6 +583,52 @@ async function saveSysConfig() {
   } catch (e: any) { notify(e.message) }
 }
 
+async function saveStrategyConfig() {
+  if (!sysConfig.value) return
+  try {
+    sysConfig.value.scanner.colos = splitListText(colosText.value)
+    sysConfig.value.scanner.exclude_colos = splitListText(excludeColosText.value)
+    sysConfig.value.scanner.preferred_colos = splitListText(preferredColosText.value)
+    sysConfig.value.scanner.ip_blacklist = splitListText(blacklistText.value)
+    sysConfig.value.scanner.post_pool_speed_test.force_test_list = splitListText(forceTestText.value)
+    sysConfig.value.scanner.post_pool_speed_test.exempt_list = splitListText(exemptText.value)
+    await api('/api/config', { method: 'PUT', body: JSON.stringify(sysConfig.value) })
+    notify('全部优选与健康策略已保存并生效')
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
+}
+
+async function applyThreeLists() {
+  try {
+    const res = await api<any>('/api/scanner/lists', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ip_blacklist: splitListText(blacklistText.value),
+        force_test_list: splitListText(forceTestText.value),
+        exempt_list: splitListText(exemptText.value),
+      }),
+    })
+    notify(`三名单已去重并生效（立即踢出 ${res.evicted} 条黑名单记录）`)
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
+}
+
+async function clearThreeLists() {
+  if (!confirm('确认清空 黑名单 / 强测名单 / 豁免名单 并恢复被封禁 IP 为候选节点？')) return
+  try {
+    await api('/api/scanner/lists/clear', { method: 'POST' })
+    notify('三名单已全部清空')
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
+}
+
+async function triggerPostSpeedTest() {
+  try {
+    await api('/api/scanner/post-speedtest', { method: 'POST' })
+    notify('已启动入池后逐个带宽复测')
+  } catch (e: any) { notify(e.message) }
+}
+
 async function changePasswords() {
   try {
     await api('/api/auth/password', { method: 'POST', body: JSON.stringify(passForm.value) })
@@ -612,6 +688,7 @@ function slotBadge(state: string) {
       <div class="flex gap-2 wrap">
         <button class="btn" :class="{ 'btn-primary': tab==='dashboard' }" @click="tab='dashboard'">运行总览</button>
         <button class="btn" :class="{ 'btn-primary': tab==='endpoints' }" @click="tab='endpoints';reloadEndpoints()">WARP 候选池</button>
+        <button class="btn" :class="{ 'btn-primary': tab==='strategy' }" @click="tab='strategy'">优选与健康策略</button>
         <button class="btn" :class="{ 'btn-primary': tab==='outbounds' }" @click="tab='outbounds'">链式代理出口</button>
         <button class="btn" :class="{ 'btn-primary': tab==='inbounds' }" @click="tab='inbounds'">入站节点管理</button>
         <button class="btn" :class="{ 'btn-primary': tab==='settings' }" @click="tab='settings'">系统与日志</button>
@@ -663,9 +740,14 @@ function slotBadge(state: string) {
           <div class="muted" style="font-size:12px;">初筛 RTT: {{ status?.runtime?.active_endpoint?.rtt_ms ? status.runtime.active_endpoint.rtt_ms.toFixed(1)+'ms' : '-' }} · 丢包 {{ status?.runtime?.active_endpoint?.loss_pct ?? 0 }}%</div>
         </div>
         <div class="card">
-          <div class="muted" style="font-size:12px;">WARP 落地出口</div>
+          <div class="muted" style="font-size:12px;">WARP 落地出口 & 节点池</div>
           <div class="mono" style="font-size:16px;font-weight:700;margin:6px 0;">{{ status?.runtime?.exit_ip || '探测中...' }}</div>
-          <div class="muted" style="font-size:12px;">地区: {{ status?.runtime?.exit_country || '-' }} · BBR: {{ status?.host?.bbr_status }} · 今日扫描 {{ status?.runtime?.scan?.scans_today ?? 0 }} 次</div>
+          <div class="muted" style="font-size:12px;">
+            {{ status?.runtime?.exit_country || '-' }} ·
+            健康池 {{ status?.runtime?.pool?.healthy_pool_count ?? 0 }}/{{ status?.runtime?.pool?.pool_target_size ?? 10 }} ·
+            豁免 {{ status?.runtime?.pool?.exempt_pool_count ?? 0 }} ·
+            冷却 {{ status?.runtime?.pool?.cooldown_pool_count ?? 0 }}
+          </div>
         </div>
         <div class="card">
           <div class="muted" style="font-size:12px;">实时速率 & 累计流量</div>
@@ -786,28 +868,41 @@ function slotBadge(state: string) {
     <div v-if="tab==='endpoints'" class="grid" style="gap:16px;">
       <div class="card flex between wrap gap-3">
         <div class="flex gap-2 wrap">
-          <select class="input" style="width:130px;" v-model="epStatusFilter" @change="reloadEndpoints">
+          <select class="input" style="width:150px;" v-model="epStatusFilter" @change="reloadEndpoints">
             <option value="all">全部状态</option>
+            <option value="in_pool">目标健康池 (InPool)</option>
+            <option value="exempt">豁免直通池 (Exempt)</option>
             <option value="active">主用 (Active)</option>
             <option value="standby">热备 (Standby)</option>
             <option value="candidate">候选 (Candidate)</option>
             <option value="cooldown">冷却 (Cooldown)</option>
             <option value="banned">拉黑 (Banned)</option>
           </select>
-          <select class="input" style="width:130px;" v-model="epTransFilter" @change="reloadEndpoints">
+          <select class="input" style="width:120px;" v-model="epTransFilter" @change="reloadEndpoints">
             <option value="all">全部协议</option>
             <option value="h3">H3 (QUIC)</option>
             <option value="h2">H2 (TCP)</option>
           </select>
           <button class="btn btn-primary" :disabled="status?.runtime?.scan?.running" @click="startScan(false)">快速扫描</button>
           <button class="btn" :disabled="status?.runtime?.scan?.running" @click="startScan(true)">含带宽扫描</button>
+          <button class="btn" :disabled="status?.runtime?.pool?.post_speed_running" @click="triggerPostSpeedTest">入池后复测</button>
           <button class="btn" @click="findSNI">Find-SNI</button>
         </div>
         <div class="flex gap-2 wrap">
+          <span class="badge badge-green">健康池 {{ status?.runtime?.pool?.healthy_pool_count ?? 0 }}/{{ status?.runtime?.pool?.pool_target_size ?? 10 }}</span>
+          <span class="badge badge-blue">豁免 {{ status?.runtime?.pool?.exempt_pool_count ?? 0 }}</span>
+          <span class="badge badge-amber">冷却 {{ status?.runtime?.pool?.cooldown_pool_count ?? 0 }}</span>
           <span class="badge badge-muted">共 {{ endpoints.length }} 条</span>
           <button class="btn" @click="syncSources">同步 GitHub 池</button>
           <button class="btn" @click="epImportModal=true">导入 IP/CIDR</button>
           <button class="btn" @click="srcModal=true">管理源 ({{ sources.length }})</button>
+        </div>
+      </div>
+
+      <div v-if="status?.runtime?.pool?.post_speed_running" class="card" style="border-color:var(--blue);">
+        <div class="flex between" style="font-size:13px;color:#38bdf8;">
+          <span>入池后逐个带宽复测中: <strong class="mono">{{ status.runtime.pool.post_speed_target }}</strong></span>
+          <span>进度 {{ status.runtime.pool.post_speed_done }}/{{ status.runtime.pool.post_speed_total }}</span>
         </div>
       </div>
 
@@ -834,6 +929,8 @@ function slotBadge(state: string) {
               <td class="mono">
                 <span v-if="ep.pinned" title="已固定">📌</span>
                 {{ ep.ip }}:{{ ep.port }}
+                <span v-if="ep.in_pool && ep.pool_role==='exempt'" class="badge badge-blue" style="margin-left:4px;">豁免池</span>
+                <span v-else-if="ep.in_pool" class="badge badge-green" style="margin-left:4px;">健康池</span>
               </td>
               <td><span class="badge" :class="ep.transport==='h3'?'badge-purple':'badge-blue'">{{ ep.transport.toUpperCase() }}</span></td>
               <td class="mono muted">{{ ep.sni }}</td>
@@ -859,6 +956,196 @@ function slotBadge(state: string) {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- TAB 2.5: STRATEGY (cfnat-linux full optimizer customization) -->
+    <div v-if="tab==='strategy' && sysConfig" class="grid" style="gap:16px;">
+      <div class="card flex between wrap gap-3">
+        <div>
+          <strong>优选与健康策略中心（完整对齐 cfnat-linux 目标健康池架构）</strong>
+          <div class="muted" style="font-size:12px;">
+            当前目标池: 健康 {{ status?.runtime?.pool?.healthy_pool_count ?? 0 }}/{{ sysConfig.scanner.pool_size }} ·
+            补齐下限 {{ sysConfig.scanner.min_healthy_count }} ·
+            豁免直通 {{ status?.runtime?.pool?.exempt_pool_count ?? 0 }} ·
+            冷却恢复 {{ status?.runtime?.pool?.cooldown_pool_count ?? 0 }}
+          </div>
+        </div>
+        <div class="flex gap-2 wrap">
+          <button class="btn btn-primary" @click="saveStrategyConfig">保存全部策略</button>
+          <button class="btn" :disabled="status?.runtime?.scan?.running" @click="startScan(sysConfig.scanner.speed_test.enabled)">按当前策略优选</button>
+          <button class="btn" :disabled="status?.runtime?.pool?.post_speed_running" @click="triggerPostSpeedTest">执行入池后复测</button>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <!-- Card 1: Target Pool & Colo -->
+        <div class="card">
+          <strong style="display:block;margin-bottom:10px;">1. 目标池规模与机房筛选</strong>
+          <div class="flex gap-3 wrap" style="margin-bottom:10px;">
+            <label><input type="checkbox" v-model="sysConfig.scanner.enabled" /> 启用自动优选</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.random_ips" /> 随机采样候选池 (random_ips)</label>
+          </div>
+          <div class="grid grid-2">
+            <div class="form-row"><label>最大候选采样上限 (max_candidates)</label><input class="input" type="number" v-model.number="sysConfig.scanner.max_candidates" /></div>
+            <div class="form-row"><label>有效 IP 配额 (valid_ip_count)</label><input class="input" type="number" v-model.number="sysConfig.scanner.valid_ip_count" /></div>
+            <div class="form-row"><label>目标健康池容量 (pool_size)</label><input class="input" type="number" v-model.number="sysConfig.scanner.pool_size" /></div>
+            <div class="form-row"><label>健康节点下限/补齐阈值 (min_healthy_count)</label><input class="input" type="number" v-model.number="sysConfig.scanner.min_healthy_count" /></div>
+          </div>
+          <div class="form-row"><label>机房白名单 colos (IATA 逗号分隔，如 HKG, NRT, SIN, LAX；留空不限)</label><input class="input mono" v-model="colosText" placeholder="例如 LAX, SJC, NRT" /></div>
+          <div class="form-row"><label>机房黑名单 exclude_colos (命中即排除)</label><input class="input mono" v-model="excludeColosText" placeholder="例如 FRA, AMS" /></div>
+          <div class="form-row"><label>加分偏好机房 preferred_colos</label><input class="input mono" v-model="preferredColosText" placeholder="例如 HKG, NRT, LAX" /></div>
+        </div>
+
+        <!-- Card 2: Latency, Probe Modes & Concurrency -->
+        <div class="card">
+          <strong style="display:block;margin-bottom:10px;">2. 延迟门槛、分环节探测模式与并发控制</strong>
+          <div class="grid grid-2">
+            <div class="form-row"><label>最大允许延迟 ms (max_latency_ms)</label><input class="input" type="number" v-model.number="sysConfig.scanner.max_latency_ms" /></div>
+            <div class="form-row"><label>单次建连超时 ms (dial_timeout_ms)</label><input class="input" type="number" v-model.number="sysConfig.scanner.dial_timeout_ms" /></div>
+            <div class="form-row"><label>最大允许丢包率 % (max_loss_pct)</label><input class="input" type="number" step="0.5" v-model.number="sysConfig.scanner.max_loss_pct" /></div>
+            <div class="form-row"><label>L1 初筛并发 / 限速 (PPS)</label>
+              <div class="flex gap-2">
+                <input class="input" type="number" v-model.number="sysConfig.scanner.concurrency" title="L1 Concurrency" />
+                <input class="input" type="number" v-model.number="sysConfig.scanner.rate_limit_pps" title="PPS" />
+              </div>
+            </div>
+            <div class="form-row"><label>重选探测模式 (scan_probe_mode)</label>
+              <select class="input" v-model="sysConfig.scanner.scan_probe_mode">
+                <option value="masque_tunnel">masque_tunnel (真实 MASQUE 隧道)</option>
+                <option value="tls_mtls">tls_mtls (TLS H2 握手)</option>
+                <option value="tcp">tcp (轻量 TCP 1-RTT)</option>
+              </select>
+            </div>
+            <div class="form-row"><label>重选验证并发 (scan_probe_concurrency)</label><input class="input" type="number" v-model.number="sysConfig.scanner.scan_probe_concurrency" /></div>
+            <div class="form-row"><label>健康巡检模式 (health_probe_mode)</label>
+              <select class="input" v-model="sysConfig.scanner.health_probe_mode">
+                <option value="masque_tunnel">masque_tunnel</option>
+                <option value="tls_mtls">tls_mtls</option>
+                <option value="tcp">tcp</option>
+              </select>
+            </div>
+            <div class="form-row"><label>健康并发 (<label><input type="checkbox" v-model="sysConfig.scanner.health_concurrency_enabled" /> 启用</label>)</label>
+              <input class="input" type="number" v-model.number="sysConfig.scanner.health_concurrency" :disabled="!sysConfig.scanner.health_concurrency_enabled" />
+            </div>
+            <div class="form-row"><label>恢复探测模式 (recovery_probe_mode)</label>
+              <select class="input" v-model="sysConfig.scanner.recovery_probe_mode">
+                <option value="masque_tunnel">masque_tunnel</option>
+                <option value="tls_mtls">tls_mtls</option>
+                <option value="tcp">tcp</option>
+              </select>
+            </div>
+            <div class="form-row"><label>恢复并发 (<label><input type="checkbox" v-model="sysConfig.scanner.recovery_concurrency_enabled" /> 启用</label>)</label>
+              <input class="input" type="number" v-model.number="sysConfig.scanner.recovery_concurrency" :disabled="!sysConfig.scanner.recovery_concurrency_enabled" />
+            </div>
+          </div>
+          <div class="form-row"><label>验证地址 (check_url)</label><input class="input mono" v-model="sysConfig.scanner.check_url" /></div>
+        </div>
+
+        <!-- Card 3: Intervals, Recovery & Score Weights -->
+        <div class="card">
+          <strong style="display:block;margin-bottom:10px;">3. 巡检周期、冷却恢复与综合评分权重</strong>
+          <div class="grid grid-2">
+            <div class="form-row"><label><input type="checkbox" v-model="sysConfig.scanner.scan_interval_enabled" /> 定时重选间隔 (分钟)</label>
+              <input class="input" type="number" v-model.number="sysConfig.scanner.scan_interval_min" :disabled="!sysConfig.scanner.scan_interval_enabled" />
+            </div>
+            <div class="form-row"><label>高频延迟监测周期 秒 (latency_monitor_interval_sec)</label><input class="input" type="number" v-model.number="sysConfig.scanner.latency_monitor_interval_sec" /></div>
+            <div class="form-row"><label>健康巡检周期 秒 (health_interval_sec)</label><input class="input" type="number" v-model.number="sysConfig.scanner.health_interval_sec" /></div>
+            <div class="form-row"><label>连续失败进入冷却阈值 (health_failures)</label><input class="input" type="number" v-model.number="sysConfig.scanner.health_failures" /></div>
+            <div class="form-row"><label>冷却时长 分钟 (recovery_cooldown_min)</label><input class="input" type="number" v-model.number="sysConfig.scanner.recovery_cooldown_min" /></div>
+            <div class="form-row"><label>冷却复活需连续成功 (recovery_successes)</label><input class="input" type="number" v-model.number="sysConfig.scanner.recovery_successes" /></div>
+            <div class="form-row"><label>防抖切换领先分差 % (switch_score_delta_pct)</label><input class="input" type="number" v-model.number="sysConfig.scanner.switch_score_delta_pct" /></div>
+            <div class="form-row"><label>切换防抖冷却 分钟 (switch_cooldown_min)</label><input class="input" type="number" v-model.number="sysConfig.scanner.switch_cooldown_min" /></div>
+          </div>
+          <div class="grid grid-4" style="margin-top:6px;">
+            <div class="form-row"><label>带宽权重</label><input class="input" type="number" v-model.number="sysConfig.scanner.score_weights.bandwidth" /></div>
+            <div class="form-row"><label>延迟权重</label><input class="input" type="number" v-model.number="sysConfig.scanner.score_weights.latency" /></div>
+            <div class="form-row"><label>丢包罚分/1%</label><input class="input" type="number" v-model.number="sysConfig.scanner.score_weights.loss" /></div>
+            <div class="form-row"><label>偏好机房分</label><input class="input" type="number" v-model.number="sysConfig.scanner.score_weights.colo" /></div>
+          </div>
+        </div>
+
+        <!-- Card 4: Pre-pool Speed Test & Blacklist Revival -->
+        <div class="card">
+          <strong style="display:block;margin-bottom:10px;">4. 入池前带宽过滤与黑名单定时复活</strong>
+          <div class="flex gap-3 wrap" style="margin-bottom:10px;">
+            <label><input type="checkbox" v-model="sysConfig.scanner.speed_test.enabled" /> 启用入池前实测过滤 (speed_test)</label>
+          </div>
+          <div class="grid grid-2">
+            <div class="form-row"><label>入池前最低带宽 Mbps (min_mbps)</label><input class="input" type="number" step="0.5" v-model.number="sysConfig.scanner.speed_test.min_mbps" /></div>
+            <div class="form-row"><label>单节点测速超时 秒 (timeout_sec)</label><input class="input" type="number" v-model.number="sysConfig.scanner.speed_test.timeout_sec" /></div>
+            <div class="form-row"><label>测速候选人数上限 (max_candidates)</label><input class="input" type="number" v-model.number="sysConfig.scanner.speed_test.max_candidates" /></div>
+            <div class="form-row"><label>测速并发 (1-3)</label><input class="input" type="number" min="1" max="3" v-model.number="sysConfig.scanner.speed_test.concurrency" /></div>
+          </div>
+          <div class="form-row"><label>测速下载 URL (speed_test.url)</label><input class="input mono" v-model="sysConfig.scanner.speed_test.url" /></div>
+
+          <hr style="border-color:var(--border);margin:14px 0;" />
+          <div class="flex gap-3 wrap" style="margin-bottom:8px;">
+            <label><input type="checkbox" v-model="sysConfig.scanner.blacklist_speed_test.enabled" /> 启用黑名单单 IP 定时测速复活 (blacklist_speed_test)</label>
+          </div>
+          <div class="grid grid-3">
+            <div class="form-row"><label>检查间隔 (小时)</label><input class="input" type="number" v-model.number="sysConfig.scanner.blacklist_speed_test.interval_hours" /></div>
+            <div class="form-row"><label>超时 (秒)</label><input class="input" type="number" v-model.number="sysConfig.scanner.blacklist_speed_test.timeout_sec" /></div>
+            <div class="form-row"><label>并发 (1-2)</label><input class="input" type="number" min="1" max="2" v-model.number="sysConfig.scanner.blacklist_speed_test.concurrency" /></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 5: Post-Pool Speed Test + Mutually Exclusive 3 Lists -->
+      <div class="card">
+        <div class="flex between wrap gap-2" style="margin-bottom:12px;">
+          <div>
+            <strong>5. 入池后逐个带宽复测与三名单互斥管理</strong>
+            <div class="muted" style="font-size:12px;">严格优先级去重: <span class="mono">ip_blacklist &gt; force_test_list &gt; exempt_list</span>；黑名单支持 IP 与 CIDR，强测/豁免仅自动操作单 IP。</div>
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-primary" @click="applyThreeLists">立即应用三名单</button>
+            <button class="btn btn-danger" @click="clearThreeLists">一键清空三名单</button>
+          </div>
+        </div>
+
+        <div class="flex gap-3 wrap" style="margin-bottom:10px;">
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.enabled" /> 启用入池后逐个复测</label>
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.auto_blacklist" /> 不达标自动加入黑名单 (auto_blacklist)</label>
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.exempt_enabled" /> 启用豁免名单 (exempt)</label>
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.exempt_direct_pool_enabled" /> 豁免独立直通池</label>
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.exempt_latency_filter_enabled" /> 豁免池先经延迟筛选</label>
+          <label><input type="checkbox" v-model="sysConfig.scanner.post_pool_speed_test.exempt_recovery_evict_enabled" /> 豁免冷却过高自动剔除</label>
+        </div>
+
+        <div class="grid grid-4">
+          <div class="form-row"><label>入池后复测最低 Mbps</label><input class="input" type="number" step="0.5" v-model.number="sysConfig.scanner.post_pool_speed_test.min_mbps" /></div>
+          <div class="form-row"><label>入池后复测超时 秒</label><input class="input" type="number" v-model.number="sysConfig.scanner.post_pool_speed_test.timeout_sec" /></div>
+          <div class="form-row"><label>豁免筛选延迟阈值 ms</label><input class="input" type="number" v-model.number="sysConfig.scanner.post_pool_speed_test.exempt_max_latency_ms" /></div>
+          <div class="form-row"><label>豁免探测模式 / 并发</label>
+            <div class="flex gap-2">
+              <select class="input" v-model="sysConfig.scanner.post_pool_speed_test.exempt_probe_mode">
+                <option value="tcp">tcp</option>
+                <option value="tls_mtls">tls_mtls</option>
+                <option value="masque_tunnel">masque_tunnel</option>
+              </select>
+              <input class="input" type="number" style="width:72px;" v-model.number="sysConfig.scanner.post_pool_speed_test.exempt_latency_concurrency" />
+            </div>
+          </div>
+          <div class="form-row"><label>豁免统计窗口 (小时)</label><input class="input" type="number" v-model.number="sysConfig.scanner.post_pool_speed_test.exempt_recovery_window_hours" /></div>
+          <div class="form-row"><label>豁免最大冷却占比 (0-1)</label><input class="input" type="number" step="0.05" v-model.number="sysConfig.scanner.post_pool_speed_test.exempt_recovery_max_ratio" /></div>
+          <div class="form-row"><label>豁免最少样本数</label><input class="input" type="number" v-model.number="sysConfig.scanner.post_pool_speed_test.exempt_recovery_min_samples" /></div>
+        </div>
+
+        <div class="grid grid-3" style="margin-top:10px;">
+          <div class="form-row">
+            <label>黑名单 ip_blacklist (每行或逗号分隔，支持 CIDR；保存立即踢出)</label>
+            <textarea class="input mono" rows="6" v-model="blacklistText" placeholder="162.159.198.99&#10;162.159.197.0/28"></textarea>
+          </div>
+          <div class="form-row">
+            <label>强制复测名单 force_test_list (必测，不达标踢回黑名单)</label>
+            <textarea class="input mono" rows="6" v-model="forceTestText" placeholder="162.159.198.207"></textarea>
+          </div>
+          <div class="form-row">
+            <label>豁免名单 exempt_list (免测速、不占常规池配额)</label>
+            <textarea class="input mono" rows="6" v-model="exemptText" placeholder="162.159.198.2"></textarea>
+          </div>
+        </div>
       </div>
     </div>
 

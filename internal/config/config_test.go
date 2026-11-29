@@ -1,0 +1,89 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestNormalizeThreeListsAndCIDR(t *testing.T) {
+	bl := []string{"162.159.198.10", "162.159.197.0/28", "162.159.198.10", "invalid-ip"}
+	ft := []string{"162.159.198.10", "162.159.197.5", "162.159.198.20", "162.159.198.20"}
+	ex := []string{"162.159.198.10", "162.159.197.8", "162.159.198.20", "162.159.199.5"}
+
+	gotBL, gotFT, gotEX := NormalizeThreeLists(bl, ft, ex)
+
+	wantBL := []string{"162.159.198.10", "162.159.197.0/28"}
+	wantFT := []string{"162.159.198.20"}
+	wantEX := []string{"162.159.199.5"}
+
+	if !reflect.DeepEqual(gotBL, wantBL) {
+		t.Fatalf("blacklist mismatch: got %v, want %v", gotBL, wantBL)
+	}
+	if !reflect.DeepEqual(gotFT, wantFT) {
+		t.Fatalf("force_test mismatch: got %v, want %v", gotFT, wantFT)
+	}
+	if !reflect.DeepEqual(gotEX, wantEX) {
+		t.Fatalf("exempt mismatch: got %v, want %v", gotEX, wantEX)
+	}
+	if IsSingleIP("162.159.197.0/28") {
+		t.Fatal("CIDR must not be reported as single IP")
+	}
+	if !IsSingleIP("162.159.198.2") {
+		t.Fatal("valid IPv4 must be reported as single IP")
+	}
+	if !MatchesIPOrCIDR("162.159.197.9", gotBL) {
+		t.Fatal("162.159.197.9 must match 162.159.197.0/28")
+	}
+}
+
+func TestConfigBackwardCompatibleMigration(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	legacyJSON := `{
+  "web": {
+    "listen_addr": "0.0.0.0:8790",
+    "username": "ZjkBox",
+    "password_hash": "$2a$10$abcdef"
+  },
+  "warp": {
+    "ip_mode": "ipv4",
+    "transport_pref": "auto"
+  },
+  "scanner": {
+    "enabled": true,
+    "scan_interval_min": 30,
+    "max_concurrency": 20,
+    "max_rtt_ms": 420,
+    "fail_threshold": 4,
+    "min_speed_mbps": 3.5,
+    "preferred_colos": ["hkg", "LAX"]
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load legacy config failed: %v", err)
+	}
+	if cfg.Web.Username != "ZjkBox" {
+		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
+	}
+	if cfg.Scanner.SchemaVersion != 2 {
+		t.Fatalf("expected migrated schema_version=2, got %d", cfg.Scanner.SchemaVersion)
+	}
+	if cfg.Scanner.MaxLatencyMs != 420 || cfg.Scanner.Concurrency != 20 || cfg.Scanner.HealthFailures != 4 {
+		t.Fatalf("legacy scanner fields not migrated cleanly: lat=%d conc=%d fail=%d",
+			cfg.Scanner.MaxLatencyMs, cfg.Scanner.Concurrency, cfg.Scanner.HealthFailures)
+	}
+	if !cfg.Scanner.RandomIPs || cfg.Scanner.PoolSize != 10 || cfg.Scanner.MinHealthyCount != 5 {
+		t.Fatalf("v1.1 default pool/random fields not set: random=%v pool=%d min=%d",
+			cfg.Scanner.RandomIPs, cfg.Scanner.PoolSize, cfg.Scanner.MinHealthyCount)
+	}
+	if !reflect.DeepEqual(cfg.Scanner.PreferredColos, []string{"HKG", "LAX"}) {
+		t.Fatalf("preferred_colos normalization failed: %v", cfg.Scanner.PreferredColos)
+	}
+}

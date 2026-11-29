@@ -91,6 +91,12 @@ cmd_status() {
     printf "  落地出口   : %s (%s)\n" \
       "$(jq -r '.exit_ip // "-"' "$STATE_FILE")" \
       "$(jq -r '.exit_country // "-"' "$STATE_FILE")"
+    printf "  目标节点池 : 健康=%s/%s (下限=%s) | 豁免=%s | 冷却=%s\n" \
+      "$(jq -r '.pool.healthy_pool_count // 0' "$STATE_FILE")" \
+      "$(jq -r '.pool.pool_target_size // 10' "$STATE_FILE")" \
+      "$(jq -r '.pool.min_healthy_count // 5' "$STATE_FILE")" \
+      "$(jq -r '.pool.exempt_pool_count // 0' "$STATE_FILE")" \
+      "$(jq -r '.pool.cooldown_pool_count // 0' "$STATE_FILE")"
     printf "  优选扫描   : running=%s | 今日次数=%s | phase=%s\n" \
       "$(jq -r '.scan.running' "$STATE_FILE")" \
       "$(jq -r '.scan.scans_today' "$STATE_FILE")" \

@@ -1,12 +1,17 @@
 package scanner
 
 import (
+	"context"
 	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/singbox"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
 func TestParseEndpointPool(t *testing.T) {
@@ -110,5 +115,143 @@ func TestParseWarpscoutLine(t *testing.T) {
 	}
 	if ep2.Colo != "LAX" || ep2.TunRTTMs != 199.33 || ep2.SpeedMbps != 42.5 || ep2.Score <= 0 {
 		t.Fatalf("unexpected endpoint metrics: %+v", ep2)
+	}
+}
+
+func TestComputeScoreMeasuredBeatsUnmeasured(t *testing.T) {
+	cfg := config.Default()
+	unmeasured := store.Endpoint{IP: "162.159.198.2", Port: 443, Transport: "h3", TunRTTMs: 170, SpeedMbps: 0}
+	measured5M := store.Endpoint{IP: "162.159.198.207", Port: 443, Transport: "h2", TunRTTMs: 170, SpeedMbps: 5.2}
+
+	s0 := ComputeScore(unmeasured, cfg.Scanner, cfg.Warp)
+	s5 := ComputeScore(measured5M, cfg.Scanner, cfg.Warp)
+	if s5 <= s0 {
+		t.Fatalf("expected 5.2 Mbps measured endpoint (%.2f) to outscore unmeasured endpoint (%.2f)", s5, s0)
+	}
+}
+
+func TestColoFilter(t *testing.T) {
+	if !MatchesColoFilter("lax", []string{"HKG", "LAX"}, []string{"FRA"}) {
+		t.Fatal("case-insensitive whitelist match should pass")
+	}
+	if MatchesColoFilter("FRA", []string{"HKG", "LAX"}, []string{"FRA"}) {
+		t.Fatal("blacklisted colo should be rejected")
+	}
+	if MatchesColoFilter("", []string{"HKG"}, nil) {
+		t.Fatal("empty colo should be rejected when whitelist is non-empty")
+	}
+	if !MatchesColoFilter("", nil, []string{"FRA"}) {
+		t.Fatal("empty colo should pass when only blacklist is set")
+	}
+}
+
+func TestSelectMergedPool(t *testing.T) {
+	cur := []store.Endpoint{
+		{ID: 1, IP: "162.159.198.10", Port: 443, Transport: "h2", Score: 70},
+		{ID: 2, IP: "162.159.198.11", Port: 443, Transport: "h2", Score: 65},
+	}
+	slowerNew := []store.Endpoint{
+		{ID: 3, IP: "162.159.198.12", Port: 443, Transport: "h2", Score: 60},
+		{ID: 4, IP: "162.159.198.13", Port: 443, Transport: "h2", Score: 55},
+	}
+	keptPool, replaced := SelectMergedPool(cur, slowerNew, 3)
+	if replaced || len(keptPool) != 3 || keptPool[0].ID != 1 {
+		t.Fatalf("expected keep-and-top-up (replaced=%v, len=%d, first=%+v)", replaced, len(keptPool), keptPool)
+	}
+
+	fasterNew := []store.Endpoint{
+		{ID: 5, IP: "162.159.198.14", Port: 443, Transport: "h2", Score: 92},
+		{ID: 6, IP: "162.159.198.15", Port: 443, Transport: "h2", Score: 85},
+	}
+	newPool, replaced2 := SelectMergedPool(cur, fasterNew, 2)
+	if !replaced2 || len(newPool) != 2 || newPool[0].ID != 5 {
+		t.Fatalf("expected hot-replace when new best beats current best (replaced=%v, pool=%+v)", replaced2, newPool)
+	}
+}
+
+func TestCooldownIsolationAndRecoveryAndLists(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Paths.DataDir = dir
+	cfg.Scanner.PoolSize = 2
+	cfg.Scanner.RecoverySuccesses = 2
+
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bus := logbus.New(100)
+	uq := usque.NewManager(cfg, bus)
+	sb := singbox.NewManager(cfg, st, bus)
+	mon := NewMonitor(cfg, st, uq, sb, bus, "test")
+
+	ep1 := store.Endpoint{IP: "162.159.198.20", Port: 443, IPVersion: 4, Transport: "h2", TunRTTMs: 90, SpeedMbps: 10, Score: 60, Status: "candidate", InPool: true, PoolRole: "pool"}
+	ep2 := store.Endpoint{IP: "162.159.198.21", Port: 443, IPVersion: 4, Transport: "h2", TunRTTMs: 110, SpeedMbps: 5, Score: 45, Status: "candidate", InPool: true, PoolRole: "pool"}
+	epCD := store.Endpoint{IP: "162.159.198.22", Port: 443, IPVersion: 4, Transport: "h2", TunRTTMs: 70, SpeedMbps: 25, Score: 85, Status: "cooldown", CooldownUntil: time.Now().Add(-time.Minute).Unix(), RecoverySuccesses: 2}
+	cdUntil := epCD.CooldownUntil
+	for _, ep := range []*store.Endpoint{&ep1, &ep2} {
+		if err := st.UpsertEndpoint(ep); err != nil {
+			t.Fatal(err)
+		}
+		ep.InPool = true
+		ep.PoolRole = "pool"
+		if err := st.SaveEndpointMetrics(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpsertEndpoint(&epCD); err != nil {
+		t.Fatal(err)
+	}
+	epCD.Status = "cooldown"
+	epCD.CooldownUntil = cdUntil
+	epCD.RecoverySuccesses = 2
+	if err := st.SaveEndpointMetrics(&epCD); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate recovered node re-entering full pool and replacing slower ep2
+	epCD.Status = "candidate"
+	epCD.CooldownUntil = 0
+	mon.tryReenterRecoveredNode(context.Background(), &epCD, cfg.Snapshot())
+	if err := st.SaveEndpointMetrics(&epCD); err != nil {
+		t.Fatal(err)
+	}
+	poolEps, err := st.ListPoolEndpoints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(poolEps) != 2 || poolEps[0].ID != epCD.ID {
+		t.Fatalf("expected recovered node to replace slower pool node, got: %+v", poolEps)
+	}
+
+	// Verify immediate blacklist eviction & mutual exclusivity
+	evicted, bl, ft, ex, err := mon.ApplyListsNow(context.Background(),
+		[]string{"162.159.198.22"},
+		[]string{"162.159.198.22", "162.159.198.20"},
+		[]string{"162.159.198.20"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evicted < 1 || len(bl) != 1 || len(ft) != 1 || len(ex) != 0 {
+		t.Fatalf("unexpected ApplyListsNow result: evicted=%d bl=%v ft=%v ex=%v", evicted, bl, ft, ex)
+	}
+	bannedCheck, _ := st.GetEndpoint(epCD.ID)
+	if bannedCheck.Status != "banned" || bannedCheck.InPool {
+		t.Fatalf("expected blacklisted node immediately banned and evicted from pool: %+v", bannedCheck)
+	}
+
+	// Clear all 3 lists restores candidate state
+	if err := mon.ClearAllLists(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := st.GetEndpoint(epCD.ID)
+	if restored.Status != "candidate" {
+		t.Fatalf("expected unbanned candidate after ClearAllLists, got %s", restored.Status)
 	}
 }
