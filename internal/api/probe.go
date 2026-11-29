@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/scanner"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/singbox"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"golang.org/x/net/proxy"
 )
 
 func pickFreePort() (int, error) {
@@ -149,35 +151,80 @@ func testOutboundViaEphemeralSingbox(
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Query real exit IP & country through the chained tunnel
-	client := scanner.NewHTTPClient(proxyAddr, "", 8*time.Second)
+	// Query real exit IP & country through the chained tunnel using a keep-alive client
+	// so we can also measure true steady-state 1-RTT latency on the warm connection.
+	dialer, dErr := proxy.SOCKS5("tcp", proxyAddr, nil, proxy.Direct)
+	if dErr != nil {
+		return 0, "", "", dErr
+	}
+	tr := &http.Transport{DisableKeepAlives: false, MaxIdleConns: 4}
+	if cd, ok := dialer.(proxy.ContextDialer); ok {
+		tr.DialContext = cd.DialContext
+	} else {
+		tr.DialContext = func(c context.Context, network, addr string) (net.Conn, error) {
+			return dialer.Dial(network, addr)
+		}
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: tr}
+
+	req, _ := http.NewRequestWithContext(runCtx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
 	start := time.Now()
-	req, _ := http.NewRequestWithContext(runCtx, http.MethodGet, "https://api.ip.sb/geoip", nil)
-	req.Header.Set("User-Agent", "curl/8.0")
 	resp, err := client.Do(req)
-	if err == nil && resp.StatusCode == 200 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		rttMs = float64(time.Since(start).Microseconds()) / 1000.0
-		var geo struct {
-			IP          string `json:"ip"`
-			CountryCode string `json:"country_code"`
-			Country     string `json:"country"`
+	if err != nil {
+		return 0, "", "", err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return 0, "", "", fmt.Errorf("trace status %d", resp.StatusCode)
+	}
+	coldRTT := float64(time.Since(start).Microseconds()) / 1000.0
+	for _, line := range stringSplitLines(string(body)) {
+		if len(line) > 3 && line[:3] == "ip=" {
+			exitIP = line[3:]
+		} else if len(line) > 4 && line[:4] == "loc=" {
+			exitCountry = line[4:]
 		}
-		if json.Unmarshal(body, &geo) == nil && geo.IP != "" {
-			country := geo.CountryCode
-			if country == "" {
-				country = geo.Country
-			}
-			return rttMs, geo.IP, country, nil
-		}
-	} else if resp != nil {
-		_ = resp.Body.Close()
 	}
 
-	// Fallback to cloudflare trace
-	rtt, _, ip, loc, err := scanner.ProbeThroughSocks(runCtx, proxyAddr, cfg.Scanner.E2ETestURL)
-	return rtt, ip, loc, err
+	// Warm keep-alive 1-RTT sample on the established tunnel
+	rttMs = coldRTT
+	for i := 0; i < 2; i++ {
+		wReq, _ := http.NewRequestWithContext(runCtx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+		ws := time.Now()
+		if wResp, wErr := client.Do(wReq); wErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(wResp.Body, 4096))
+			_ = wResp.Body.Close()
+			if wResp.StatusCode < 400 {
+				sample := float64(time.Since(ws).Microseconds()) / 1000.0
+				if rttMs == coldRTT || sample < rttMs {
+					rttMs = sample
+				}
+			}
+		}
+	}
+	rttMs = math.Round(rttMs*100) / 100
+	return rttMs, exitIP, exitCountry, nil
+}
+
+func stringSplitLines(s string) []string {
+	var out []string
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			line := s[cur:i]
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+			out = append(out, line)
+			cur = i + 1
+		}
+	}
+	if cur < len(s) {
+		out = append(out, s[cur:])
+	}
+	return out
 }
 
 // Unused import guard if singbox package helpers are called from server.go

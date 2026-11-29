@@ -94,3 +94,21 @@ func TestScoreAndHysteresis(t *testing.T) {
 		t.Fatalf("expected switch after cooldown when epB has >20%% higher score")
 	}
 }
+
+func TestParseWarpscoutLine(t *testing.T) {
+	cfg := config.Default().ConfigData
+	prog := `{"event":"progress","phase":"tunnels","done":3,"total":14}`
+	ev, phase, done, total, ep, _ := ParseWarpscoutLine(prog, "h3", "consumer-masque.cloudflareclient.com", cfg)
+	if ev != "progress" || phase != "tunnels" || done != 3 || total != 14 || ep != nil {
+		t.Fatalf("unexpected progress parse: %s %s %d/%d", ev, phase, done, total)
+	}
+
+	epLine := `{"event":"endpoint","endpoint":{"endpoint":"162.159.198.2:4443","ip":"162.159.198.2","port":4443,"seen_as":"CN","node":"LAX","node_city":"Los Angeles","node_country":"US","ping_ms":164.046,"tun_ping_ms":199.33,"loss_pct":0,"speed_mbps":42.5,"measured":true,"torn":false}}`
+	ev2, _, _, _, ep2, _ := ParseWarpscoutLine(epLine, "h3", "consumer-masque.cloudflareclient.com", cfg)
+	if ev2 != "endpoint" || ep2 == nil {
+		t.Fatalf("expected parsed endpoint")
+	}
+	if ep2.Colo != "LAX" || ep2.TunRTTMs != 199.33 || ep2.SpeedMbps != 42.5 || ep2.Score <= 0 {
+		t.Fatalf("unexpected endpoint metrics: %+v", ep2)
+	}
+}

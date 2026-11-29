@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
@@ -19,27 +21,30 @@ import (
 )
 
 type ScanProgress struct {
-	Running     bool   `json:"running"`
-	Phase       string `json:"phase"`
-	Discovered  int    `json:"discovered"`
-	LastScanAt  int64  `json:"last_scan_at"`
-	LastError   string `json:"last_error"`
-	ScansToday  int    `json:"scans_today"`
-	TodayDate   string `json:"today_date"`
+	Running       bool   `json:"running"`
+	Phase         string `json:"phase"`
+	Done          int    `json:"done"`
+	Total         int    `json:"total"`
+	CurrentTarget string `json:"current_target"`
+	Discovered    int    `json:"discovered"`
+	LastScanAt    int64  `json:"last_scan_at"`
+	LastError     string `json:"last_error"`
+	ScansToday    int    `json:"scans_today"`
+	TodayDate     string `json:"today_date"`
 }
 
 type RuntimeState struct {
-	UpdatedAt     int64            `json:"updated_at"`
-	Version       string           `json:"version"`
-	Singbox       singbox.Status   `json:"singbox"`
-	Slots         []usque.SlotInfo `json:"slots"`
-	ActiveEP      *store.Endpoint  `json:"active_endpoint,omitempty"`
-	StandbyEP     *store.Endpoint  `json:"standby_endpoint,omitempty"`
-	Scan          ScanProgress     `json:"scan"`
-	WARPRegistered bool            `json:"warp_registered"`
-	ExitIP        string           `json:"exit_ip"`
-	ExitCountry   string           `json:"exit_country"`
-	Colo          string           `json:"colo"`
+	UpdatedAt      int64            `json:"updated_at"`
+	Version        string           `json:"version"`
+	Singbox        singbox.Status   `json:"singbox"`
+	Slots          []usque.SlotInfo `json:"slots"`
+	ActiveEP       *store.Endpoint  `json:"active_endpoint,omitempty"`
+	StandbyEP      *store.Endpoint  `json:"standby_endpoint,omitempty"`
+	Scan           ScanProgress     `json:"scan"`
+	WARPRegistered bool             `json:"warp_registered"`
+	ExitIP         string           `json:"exit_ip"`
+	ExitCountry    string           `json:"exit_country"`
+	Colo           string           `json:"colo"`
 }
 
 type Monitor struct {
@@ -59,6 +64,9 @@ type Monitor struct {
 	exitCountry  string
 	colo         string
 	cancel       context.CancelFunc
+
+	evMu   sync.Mutex
+	evSubs map[chan map[string]any]struct{}
 }
 
 func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *singbox.Manager, bus *logbus.Bus, version string) *Monitor {
@@ -80,7 +88,32 @@ func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *s
 		scan: ScanProgress{
 			TodayDate: time.Now().Format("2006-01-02"),
 		},
+		evSubs: make(map[chan map[string]any]struct{}),
 	}
+}
+
+func (m *Monitor) SubscribeEvents() (<-chan map[string]any, func()) {
+	ch := make(chan map[string]any, 128)
+	m.evMu.Lock()
+	m.evSubs[ch] = struct{}{}
+	m.evMu.Unlock()
+	return ch, func() {
+		m.evMu.Lock()
+		delete(m.evSubs, ch)
+		close(ch)
+		m.evMu.Unlock()
+	}
+}
+
+func (m *Monitor) emitEvent(ev map[string]any) {
+	m.evMu.Lock()
+	for ch := range m.evSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	m.evMu.Unlock()
 }
 
 func (m *Monitor) allowsEndpoint(ep store.Endpoint, snap config.ConfigData) bool {
@@ -126,7 +159,6 @@ func (m *Monitor) Stop() {
 }
 
 func (m *Monitor) loop(ctx context.Context) {
-	// Bootstrap initial active/standby slots if WARP account is registered
 	if m.usque.HasAccount() {
 		if err := m.BootstrapInitialTunnel(ctx); err != nil {
 			m.bus.Warnf("scanner", "Initial tunnel bootstrap deferred: %v", err)
@@ -151,13 +183,13 @@ func (m *Monitor) loop(ctx context.Context) {
 				m.runHealthCycle(ctx)
 			}
 			m.PersistState()
-			// Check periodic scan due
+
 			m.mu.Lock()
 			last := m.scan.LastScanAt
 			running := m.scan.Running
 			m.mu.Unlock()
 			if snap.Scanner.Enabled && !running && (last == 0 || time.Since(time.Unix(last, 0)) >= scanInterval) {
-				_, _ = m.TriggerScan(false)
+				_, _ = m.TriggerScan(true)
 			}
 		}
 	}
@@ -191,7 +223,6 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 		return fmt.Errorf("no compatible endpoints for host IP stack")
 	}
 
-	// Prioritize scored endpoints or canonical .2:443 seeds
 	var primary *store.Endpoint
 	var standby *store.Endpoint
 	for i := range filtered {
@@ -208,7 +239,6 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 	}
 
 	if _, err := m.ActivateEndpoint(ctx, *primary, "Initial startup activation"); err != nil {
-		// Try up to 6 diverse fallbacks (including H2 and alt ports)
 		tried := 0
 		for i := range filtered {
 			if filtered[i].ID == primary.ID {
@@ -286,7 +316,6 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 		return nil, err
 	}
 
-	// Demote old active rows in DB
 	if prev != nil && prev.Endpoint != nil && prev.Endpoint.ID != ep.ID {
 		_ = m.store.SetEndpointStatus(prev.Endpoint.ID, "candidate", nil)
 	}
@@ -298,14 +327,16 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 		ep.SeenAs = probedLoc
 	}
 	if probedRTT > 0 {
-		ep.TunRTTMs = probedRTT
+		ep.TunRTTMs = math.Round(probedRTT*100) / 100
 	}
 	ep.LastCheckedAt = time.Now().Unix()
 	ep.Score = ComputeScore(ep, snap.Scanner, snap.Warp)
 	_ = m.store.SaveEndpointMetrics(&ep)
+	m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 
 	newLabel := fmt.Sprintf("%s:%d (%s)", ep.IP, ep.Port, ep.Transport)
 	_ = m.store.RecordSwitchEvent(prevLabel, newLabel, reason)
+	m.emitEvent(map[string]any{"type": "switch_event", "from": prevLabel, "to": newLabel, "reason": reason})
 
 	m.mu.Lock()
 	m.lastSwitchAt = time.Now()
@@ -322,14 +353,50 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 
 	m.bus.Infof("scanner", "Activated WARP endpoint %s [colo=%s, rtt=%.1fms, reason=%s]", newLabel, probedColo, probedRTT, reason)
 	m.PersistState()
+
+	// Measure real tunnel download bandwidth asynchronously if not yet measured
+	if ep.SpeedMbps == 0 {
+		go func(target store.Endpoint) {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 18*time.Second)
+			defer sCancel()
+			_, _ = m.MeasureActiveSpeed(sCtx)
+		}(ep)
+	}
 	return info, nil
+}
+
+// MeasureActiveSpeed benchmarks real download bandwidth (Mbps) through the active WARP slot.
+func (m *Monitor) MeasureActiveSpeed(ctx context.Context) (float64, error) {
+	primary := m.usque.PrimaryInfo()
+	if primary == nil || primary.Endpoint == nil {
+		return 0, fmt.Errorf("no active WARP slot running")
+	}
+	snap := m.cfg.Snapshot()
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", primary.Port)
+	mbps, err := MeasureSpeedThroughSocks(ctx, socksAddr, snap.Scanner.SpeedTestURL)
+	if err != nil {
+		return 0, err
+	}
+	mbps = math.Round(mbps*100) / 100
+	ep, dbErr := m.store.GetEndpoint(primary.Endpoint.ID)
+	if dbErr != nil {
+		ep = primary.Endpoint
+	}
+	ep.SpeedMbps = mbps
+	ep.LastCheckedAt = time.Now().Unix()
+	ep.Score = ComputeScore(*ep, snap.Scanner, snap.Warp)
+	_ = m.store.SaveEndpointMetrics(ep)
+	_ = m.store.RecordEndpointHistory(ep.ID, ep.TunRTTMs, ep.LossPct, ep.SpeedMbps, ep.Score)
+	m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+	m.PersistState()
+	m.bus.Infof("scanner", "Active endpoint %s:%d bandwidth measured: %.2f Mbps", ep.IP, ep.Port, mbps)
+	return mbps, nil
 }
 
 func (m *Monitor) runHealthCycle(ctx context.Context) {
 	snap := m.cfg.Snapshot()
 	now := time.Now()
 
-	// 1. Check active primary slot
 	primary := m.usque.PrimaryInfo()
 	if primary != nil && primary.Endpoint != nil {
 		socksAddr := fmt.Sprintf("127.0.0.1:%d", primary.Port)
@@ -350,6 +417,7 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 			ep.Score = ComputeScore(*ep, snap.Scanner, snap.Warp)
 			_ = m.store.SaveEndpointMetrics(ep)
 			_ = m.store.RecordEndpointHistory(ep.ID, ep.TunRTTMs, ep.LossPct, ep.SpeedMbps, ep.Score)
+			m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 
 			m.mu.Lock()
 			if ip != "" {
@@ -365,6 +433,7 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 		} else {
 			ApplyHealthCheckResult(ep, false, 0, 100, snap.Scanner, now)
 			_ = m.store.SaveEndpointMetrics(ep)
+			m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 			m.bus.Warnf("scanner", "Active endpoint %s:%d failed health check (%d/%d): %v",
 				ep.IP, ep.Port, ep.FailCount, snap.Scanner.FailThreshold, err)
 
@@ -375,7 +444,6 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 		}
 	}
 
-	// 2. Check cooldown recovery
 	eps, err := m.store.ListEndpoints("all", "all", 1500)
 	if err != nil {
 		return
@@ -395,7 +463,6 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 		}
 	}
 
-	// 3. Ensure standby slot is warm
 	if bestCandidate != nil {
 		slots := m.usque.Slots()
 		hasStandby := false
@@ -413,7 +480,6 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 		}
 	}
 
-	// 4. Merit-based hysteresis switch
 	if primary != nil && primary.Endpoint != nil && bestCandidate != nil {
 		cur, err := m.store.GetEndpoint(primary.Endpoint.ID)
 		if err == nil {
@@ -428,11 +494,10 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 }
 
 func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint) {
-	eps, err := m.store.ListEndpoints("all", "all", 50)
+	eps, err := m.store.ListEndpoints("all", "all", 100)
 	if err != nil {
 		return
 	}
-	// Prefer standby first, then highest-score candidate
 	for _, targetStatus := range []string{"standby", "candidate"} {
 		for _, ep := range eps {
 			if ep.ID == failed.ID || ep.Status != targetStatus {
@@ -459,13 +524,18 @@ func (m *Monitor) TriggerScan(withSpeed bool) (bool, error) {
 	}
 	m.scan.Running = true
 	m.scan.Phase = "syncing_sources"
+	m.scan.Done = 0
+	m.scan.Total = 0
+	m.scan.CurrentTarget = ""
 	m.scan.Discovered = 0
 	m.scan.LastError = ""
 	m.scan.ScansToday++
-	scanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	scanCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	m.scanCancel = cancel
+	progCopy := m.scan
 	m.mu.Unlock()
 
+	m.emitEvent(map[string]any{"type": "scan_progress", "scan": progCopy})
 	go m.executeScan(scanCtx, withSpeed)
 	return true, nil
 }
@@ -483,9 +553,12 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		m.mu.Lock()
 		m.scan.Running = false
 		m.scan.Phase = "idle"
+		m.scan.CurrentTarget = ""
 		m.scan.LastScanAt = time.Now().Unix()
 		m.scanCancel = nil
+		progCopy := m.scan
 		m.mu.Unlock()
+		m.emitEvent(map[string]any{"type": "scan_progress", "scan": progCopy})
 		m.PersistState()
 	}()
 
@@ -495,16 +568,53 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		m.bus.Warnf("scanner", "Source sync warning: %v", err)
 	}
 
-	discovered := 0
-	updateProgress := func(phase string) {
+	var discovered int64
+	updateProgress := func(phase string, done, total int, current string) {
 		m.mu.Lock()
 		m.scan.Phase = phase
-		m.scan.Discovered = discovered
+		m.scan.Done = done
+		m.scan.Total = total
+		m.scan.CurrentTarget = current
+		m.scan.Discovered = int(atomic.LoadInt64(&discovered))
+		progCopy := m.scan
 		m.mu.Unlock()
+		m.emitEvent(map[string]any{"type": "scan_progress", "scan": progCopy})
 	}
 
-	// Phase 1: Use warpscout for authentic MASQUE scanning if installed
-	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil {
+	// Stage 1: L1 1-RTT latency pre-screening over H2/TCP candidate pool
+	if ctx.Err() == nil {
+		eps, err := m.store.ListEndpoints("candidate", "h2", 240)
+		if err == nil && len(eps) > 0 {
+			var eligible []store.Endpoint
+			for _, ep := range eps {
+				if m.allowsEndpoint(ep, snap) {
+					eligible = append(eligible, ep)
+				}
+			}
+			totalL1 := len(eligible)
+			var doneL1 int64
+			updateProgress("l1_prescreen", 0, totalL1, "")
+			RateLimitedBatch(ctx, eligible, snap.Scanner.MaxConcurrency, snap.Scanner.RateLimitPPS, func(ep store.Endpoint) {
+				rtt, err := ProbeTCP1RTT(ctx, ep.IP, ep.Port, 2*time.Second)
+				d := int(atomic.AddInt64(&doneL1, 1))
+				if err == nil && (snap.Scanner.MaxRTTMs <= 0 || rtt <= float64(snap.Scanner.MaxRTTMs)) {
+					ep.RTTMs = math.Round(rtt*100) / 100
+					ep.LossPct = 0
+					ep.Score = ComputeScore(ep, snap.Scanner, snap.Warp)
+					ep.LastCheckedAt = time.Now().Unix()
+					_ = m.store.SaveEndpointMetrics(&ep)
+					atomic.AddInt64(&discovered, 1)
+					m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+				}
+				if d%10 == 0 || d == totalL1 {
+					updateProgress("l1_prescreen", d, totalL1, fmt.Sprintf("%s:%d", ep.IP, ep.Port))
+				}
+			})
+		}
+	}
+
+	// Stage 2: L2 authentic MASQUE tunnel probing (and -speed bandwidth test) via warpscout
+	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil && ctx.Err() == nil {
 		protos := []string{"masque", "masque-h2"}
 		if snap.Warp.TransportPref == "h3" {
 			protos = []string{"masque"}
@@ -514,58 +624,66 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 
 		for _, proto := range protos {
 			if ctx.Err() != nil {
-				return
+				break
 			}
-			updateProgress("warpscout_" + proto)
-			_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, withSpeed, "", func(ep store.Endpoint) {
-				if err := m.store.UpsertEndpoint(&ep); err == nil {
-					discovered++
-					updateProgress("warpscout_" + proto)
-				}
-			})
-			if m.hasIPv6 && (snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto") {
-				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, withSpeed, "", func(ep store.Endpoint) {
+			stageName := "l2_" + proto
+			updateProgress(stageName, 0, 0, "")
+			_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, withSpeed, "",
+				func(phase string, done, total int) {
+					updateProgress(stageName+"_"+phase, done, total, "")
+				},
+				func(ep store.Endpoint) {
 					if err := m.store.UpsertEndpoint(&ep); err == nil {
-						discovered++
-						updateProgress("warpscout_" + proto + "_v6")
+						atomic.AddInt64(&discovered, 1)
+						m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 					}
-				})
+				},
+			)
+			if m.hasIPv6 && (snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto") {
+				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, withSpeed, "",
+					func(phase string, done, total int) {
+						updateProgress(stageName+"_v6_"+phase, done, total, "")
+					},
+					func(ep store.Endpoint) {
+						if err := m.store.UpsertEndpoint(&ep); err == nil {
+							atomic.AddInt64(&discovered, 1)
+							m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+						}
+					},
+				)
 			}
 		}
 	}
 
-	// Phase 2: Rate-limited TLS pre-screen for remaining H2 candidates in DB
-	if ctx.Err() == nil {
-		updateProgress("probing_pool")
-		eps, err := m.store.ListEndpoints("candidate", "h2", 200)
-		if err == nil && len(eps) > 0 {
-			var mu sync.Mutex
-			RateLimitedBatch(ctx, eps, snap.Scanner.MaxConcurrency, snap.Scanner.RateLimitPPS, func(ep store.Endpoint) {
-				if !m.allowsEndpoint(ep, snap) {
-					return
-				}
-				rtt, err := ProbeTLSHandshake(ctx, ep.IP, ep.Port, ep.SNI, 2500*time.Millisecond)
-				if err == nil && (snap.Scanner.MaxRTTMs <= 0 || rtt <= float64(snap.Scanner.MaxRTTMs)) {
-					ep.RTTMs = rtt
-					if ep.TunRTTMs == 0 {
-						ep.TunRTTMs = rtt
-					}
-					ep.LossPct = 0
-					ep.Score = ComputeScore(ep, snap.Scanner, snap.Warp)
-					ep.LastCheckedAt = time.Now().Unix()
-					_ = m.store.SaveEndpointMetrics(&ep)
-					mu.Lock()
-					discovered++
-					mu.Unlock()
-				}
-			})
+	// Stage 3: Ensure active primary has fresh bandwidth measurement and evaluate merit switch
+	if ctx.Err() == nil && m.usque.HasAccount() {
+		updateProgress("l3_speed_verify", 0, 1, "")
+		if m.usque.PrimaryInfo() == nil {
+			_ = m.BootstrapInitialTunnel(ctx)
+		} else if withSpeed {
+			_, _ = m.MeasureActiveSpeed(ctx)
 		}
-	}
+		updateProgress("l3_speed_verify", 1, 1, "")
 
-	updateProgress("evaluating_top_k")
-	// Phase 3: If we have an active primary, check if a new top candidate outperforms it
-	if m.usque.HasAccount() && m.usque.PrimaryInfo() == nil {
-		_ = m.BootstrapInitialTunnel(ctx)
+		// Check if top candidate beats active primary cleanly
+		if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
+			if cur, err := m.store.GetEndpoint(p.Endpoint.ID); err == nil {
+				if eps, err2 := m.store.ListEndpoints("candidate", "all", 20); err2 == nil {
+					for _, cand := range eps {
+						if !m.allowsEndpoint(cand, snap) || cand.Score <= 0 {
+							continue
+						}
+						m.mu.Lock()
+						lastSw := m.lastSwitchAt
+						m.mu.Unlock()
+						if ShouldMeritSwitch(*cur, cand, snap.Scanner, lastSw, time.Now()) {
+							_, _ = m.ActivateEndpoint(ctx, cand, fmt.Sprintf("Scan merit switch (%.1f vs %.1f)", cand.Score, cur.Score))
+						}
+						break
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -579,13 +697,18 @@ func (m *Monitor) State() RuntimeState {
 
 	slots := m.usque.Slots()
 	var activeEP, standbyEP *store.Endpoint
-	for _, sl := range slots {
-		if sl.Role == "primary" && sl.Endpoint != nil {
-			cp := *sl.Endpoint
+	for i := range slots {
+		if slots[i].Endpoint != nil && slots[i].Endpoint.ID > 0 {
+			if fresh, err := m.store.GetEndpoint(slots[i].Endpoint.ID); err == nil {
+				slots[i].Endpoint = fresh
+			}
+		}
+		if slots[i].Role == "primary" && slots[i].Endpoint != nil {
+			cp := *slots[i].Endpoint
 			activeEP = &cp
 		}
-		if sl.Role == "standby" && sl.Endpoint != nil {
-			cp := *sl.Endpoint
+		if slots[i].Role == "standby" && slots[i].Endpoint != nil {
+			cp := *slots[i].Endpoint
 			standbyEP = &cp
 		}
 	}

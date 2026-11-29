@@ -19,8 +19,12 @@ function notify(msg: string) {
 }
 
 // Live state
+const wsConnected = ref(false)
 const status = ref<any>(null)
 const connections = ref<any>({ connections: [], downloadTotal: 0, uploadTotal: 0 })
+const traffic = ref<any>({ up_bps: 0, down_bps: 0, upload_total: 0, download_total: 0, active_count: 0 })
+const rttHistory = ref<number[]>([])
+const speedHistory = ref<number[]>([])
 const logs = ref<any[]>([])
 const endpoints = ref<any[]>([])
 const sources = ref<any[]>([])
@@ -131,29 +135,91 @@ async function reloadEndpoints() {
   endpoints.value = await api(`/api/endpoints?status=${epStatusFilter.value}&transport=${epTransFilter.value}`)
 }
 
+function formatRate(bps: number): string {
+  if (!bps || bps <= 0) return '0 B/s'
+  return `${formatBytes(bps)}/s`
+}
+
+function sparklinePoints(arr: number[], w = 220, h = 44): string {
+  if (!arr.length) return ''
+  const max = Math.max(...arr, 1)
+  const min = Math.min(...arr, 0)
+  const span = Math.max(max - min, 1)
+  return arr.map((v, i) => {
+    const x = arr.length === 1 ? w : (i / (arr.length - 1)) * w
+    const y = h - ((v - min) / span) * (h - 6) - 3
+    return `${x.toFixed(1)},${y.toFixed(1)}`
+  }).join(' ')
+}
+
+function upsertLiveEndpoint(ep: any) {
+  if (!ep || !ep.ip) return
+  if (epStatusFilter.value !== 'all' && ep.status !== epStatusFilter.value) return
+  if (epTransFilter.value !== 'all' && ep.transport !== epTransFilter.value) return
+  const idx = endpoints.value.findIndex((x: any) => x.id === ep.id || (x.ip === ep.ip && x.port === ep.port && x.transport === ep.transport))
+  if (idx >= 0) {
+    endpoints.value[idx] = ep
+  } else {
+    endpoints.value.unshift(ep)
+  }
+  endpoints.value.sort((a: any, b: any) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.score || 0) - (a.score || 0) || (a.tun_rtt_ms || 9999) - (b.tun_rtt_ms || 9999))
+}
+
 function connectWS() {
   if (!token.value) return
   ws?.close()
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   ws = new WebSocket(`${proto}//${location.host}/api/ws/live?token=${encodeURIComponent(token.value)}`)
+  ws.onopen = () => { wsConnected.value = true }
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data)
       if (msg.type === 'init') {
         logs.value = msg.logs || []
         if (status.value) status.value.runtime = msg.runtime
+        if (msg.connections) connections.value = msg.connections
       } else if (msg.type === 'log') {
         logs.value.push(msg.entry)
         if (logs.value.length > 300) logs.value.shift()
+      } else if (msg.type === 'scan_progress') {
+        if (status.value?.runtime) status.value.runtime.scan = msg.scan
+      } else if (msg.type === 'endpoint_update') {
+        upsertLiveEndpoint(msg.endpoint)
+        if (status.value?.runtime?.active_endpoint && msg.endpoint?.id === status.value.runtime.active_endpoint.id) {
+          status.value.runtime.active_endpoint = msg.endpoint
+        }
+      } else if (msg.type === 'switch_event') {
+        switchEvents.value.unshift({
+          id: Date.now(), from_endpoint: msg.from, to_endpoint: msg.to, reason: msg.reason, created_at: Math.floor(Date.now() / 1000),
+        })
       } else if (msg.type === 'tick') {
         if (status.value) status.value.runtime = msg.runtime
         if (msg.connections) connections.value = msg.connections
+        if (msg.traffic) traffic.value = msg.traffic
+        const rtt = msg.runtime?.active_endpoint?.tun_rtt_ms || msg.runtime?.active_endpoint?.rtt_ms || 0
+        if (rtt > 0) {
+          rttHistory.value.push(rtt)
+          if (rttHistory.value.length > 60) rttHistory.value.shift()
+        }
+        const dlKB = (msg.traffic?.down_bps || 0) / 1024
+        speedHistory.value.push(dlKB)
+        if (speedHistory.value.length > 60) speedHistory.value.shift()
       }
     } catch {}
   }
   ws.onclose = () => {
-    if (token.value) setTimeout(connectWS, 3000)
+    wsConnected.value = false
+    if (token.value) setTimeout(connectWS, 2500)
   }
+}
+
+async function measureActiveSpeed() {
+  try {
+    notify('正在通过当前 WARP 隧道实测下载带宽...')
+    const res = await api<{ speed_mbps: number }>('/api/warp/speedtest', { method: 'POST' })
+    notify(`实测带宽: ${res.speed_mbps.toFixed(2)} Mbps`)
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
 }
 
 onMounted(() => {
@@ -537,7 +603,9 @@ function slotBadge(state: string) {
           <div class="muted" style="font-size:12px;">
             {{ status?.runtime?.version }} · {{ status?.external_host }} ·
             <span v-if="status?.runtime?.singbox?.running" style="color:#4ade80;">sing-box 运行中</span>
-            <span v-else style="color:#f87171;">sing-box 未运行</span>
+            <span v-else style="color:#f87171;">sing-box 未运行</span> ·
+            <span v-if="wsConnected" style="color:#38bdf8;">● WS 实时监控中 (1s)</span>
+            <span v-else style="color:#fbbf24;">○ WS 重连中...</span>
           </div>
         </div>
       </div>
@@ -571,34 +639,66 @@ function slotBadge(state: string) {
       <!-- KPI Cards -->
       <div class="grid grid-4">
         <div class="card">
-          <div class="muted" style="font-size:12px;">当前主用 Endpoint</div>
+          <div class="flex between">
+            <span class="muted" style="font-size:12px;">当前主用 Endpoint</span>
+            <span class="badge badge-blue">{{ status?.runtime?.active_endpoint?.transport?.toUpperCase() || '-' }}</span>
+          </div>
           <div class="mono" style="font-size:16px;font-weight:700;margin:6px 0;">
             {{ status?.runtime?.active_endpoint ? `${status.runtime.active_endpoint.ip}:${status.runtime.active_endpoint.port}` : '未连接' }}
           </div>
           <div class="flex gap-2">
-            <span class="badge badge-blue">{{ status?.runtime?.active_endpoint?.transport?.toUpperCase() || '-' }}</span>
             <span class="badge badge-green" v-if="status?.runtime?.colo">Colo: {{ status.runtime.colo }}</span>
+            <span class="badge badge-muted" v-if="status?.runtime?.active_endpoint?.score">评分 {{ status.runtime.active_endpoint.score.toFixed(1) }}</span>
           </div>
         </div>
         <div class="card">
-          <div class="muted" style="font-size:12px;">隧道延迟 / 带宽 / 丢包</div>
-          <div style="font-size:18px;font-weight:700;margin:6px 0;">
-            {{ status?.runtime?.active_endpoint ? `${Math.round(status.runtime.active_endpoint.tun_rtt_ms)} ms` : '-' }}
-            <span class="muted" style="font-size:13px;"> / {{ status?.runtime?.active_endpoint?.speed_mbps ? status.runtime.active_endpoint.speed_mbps.toFixed(1)+' Mbps' : '待测' }}</span>
+          <div class="flex between">
+            <span class="muted" style="font-size:12px;">隧道 1-RTT / 实测带宽</span>
+            <button class="btn btn-sm" @click="measureActiveSpeed">实测带宽</button>
           </div>
-          <div class="muted" style="font-size:12px;">丢包率: {{ status?.runtime?.active_endpoint?.loss_pct ?? 0 }}% · 今日扫描 {{ status?.runtime?.scan?.scans_today ?? 0 }} 次</div>
+          <div style="font-size:18px;font-weight:700;margin:6px 0;">
+            {{ status?.runtime?.active_endpoint?.tun_rtt_ms ? `${status.runtime.active_endpoint.tun_rtt_ms.toFixed(1)} ms` : (status?.runtime?.active_endpoint?.rtt_ms ? `${status.runtime.active_endpoint.rtt_ms.toFixed(1)} ms` : '-') }}
+            <span style="color:#4ade80;font-size:14px;"> · {{ status?.runtime?.active_endpoint?.speed_mbps ? status.runtime.active_endpoint.speed_mbps.toFixed(1)+' Mbps' : '待测' }}</span>
+          </div>
+          <div class="muted" style="font-size:12px;">初筛 RTT: {{ status?.runtime?.active_endpoint?.rtt_ms ? status.runtime.active_endpoint.rtt_ms.toFixed(1)+'ms' : '-' }} · 丢包 {{ status?.runtime?.active_endpoint?.loss_pct ?? 0 }}%</div>
         </div>
         <div class="card">
           <div class="muted" style="font-size:12px;">WARP 落地出口</div>
           <div class="mono" style="font-size:16px;font-weight:700;margin:6px 0;">{{ status?.runtime?.exit_ip || '探测中...' }}</div>
-          <div class="muted" style="font-size:12px;">归属地区: {{ status?.runtime?.exit_country || '-' }} · BBR: {{ status?.host?.bbr_status }}</div>
+          <div class="muted" style="font-size:12px;">地区: {{ status?.runtime?.exit_country || '-' }} · BBR: {{ status?.host?.bbr_status }} · 今日扫描 {{ status?.runtime?.scan?.scans_today ?? 0 }} 次</div>
         </div>
         <div class="card">
-          <div class="muted" style="font-size:12px;">流量与连接数</div>
+          <div class="muted" style="font-size:12px;">实时速率 & 累计流量</div>
           <div style="font-size:16px;font-weight:700;margin:6px 0;">
-            ↑ {{ formatBytes(connections.uploadTotal) }} / ↓ {{ formatBytes(connections.downloadTotal) }}
+            ↑ {{ formatRate(traffic.up_bps) }} / ↓ {{ formatRate(traffic.down_bps) }}
           </div>
-          <div class="muted" style="font-size:12px;">活跃连接: {{ connections.connections?.length || 0 }} · 入站 {{ status?.inbounds_count || 0 }} / 出站 {{ status?.outbounds_count || 0 }}</div>
+          <div class="muted" style="font-size:12px;">累计 ↑ {{ formatBytes(connections.uploadTotal) }} / ↓ {{ formatBytes(connections.downloadTotal) }} · 连接 {{ connections.connections?.length || 0 }}</div>
+        </div>
+      </div>
+
+      <!-- Real-time Sparklines -->
+      <div class="grid grid-2">
+        <div class="card flex between gap-3">
+          <div>
+            <div class="muted" style="font-size:12px;">隧道实时延迟趋势 (近 60s)</div>
+            <div style="font-size:20px;font-weight:700;color:#38bdf8;">
+              {{ rttHistory.length ? rttHistory[rttHistory.length - 1].toFixed(1) + ' ms' : '-' }}
+            </div>
+          </div>
+          <svg width="220" height="44" style="overflow:visible;">
+            <polyline v-if="rttHistory.length > 1" fill="none" stroke="#38bdf8" stroke-width="2" :points="sparklinePoints(rttHistory)" />
+          </svg>
+        </div>
+        <div class="card flex between gap-3">
+          <div>
+            <div class="muted" style="font-size:12px;">实时下行吞吐趋势 (近 60s)</div>
+            <div style="font-size:20px;font-weight:700;color:#4ade80;">
+              {{ formatRate(traffic.down_bps) }}
+            </div>
+          </div>
+          <svg width="220" height="44" style="overflow:visible;">
+            <polyline v-if="speedHistory.length > 1" fill="none" stroke="#4ade80" stroke-width="2" :points="sparklinePoints(speedHistory)" />
+          </svg>
         </div>
       </div>
 
@@ -613,8 +713,14 @@ function slotBadge(state: string) {
               <button class="btn btn-sm btn-danger" v-if="status?.runtime?.scan?.running" @click="stopScan">停止</button>
             </div>
           </div>
-          <div v-if="status?.runtime?.scan?.running" class="badge badge-amber" style="margin-bottom:10px;">
-            扫描中: {{ status.runtime.scan.phase }} (已发现 {{ status.runtime.scan.discovered }})
+          <div v-if="status?.runtime?.scan?.running" style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--amber-bg);border:1px solid rgba(245,158,11,.35);">
+            <div class="flex between" style="font-size:12px;color:#fbbf24;margin-bottom:4px;">
+              <span>正在优选: <strong>{{ status.runtime.scan.phase }}</strong> {{ status.runtime.scan.current_target }}</span>
+              <span>进度 {{ status.runtime.scan.done }}/{{ status.runtime.scan.total || '?' }} · 可用 {{ status.runtime.scan.discovered }}</span>
+            </div>
+            <div style="height:5px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden;">
+              <div :style="{width: status.runtime.scan.total ? Math.min(100, (status.runtime.scan.done/status.runtime.scan.total)*100)+'%' : '35%', height:'100%', background:'#fbbf24', transition:'width .3s'}"></div>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -705,12 +811,22 @@ function slotBadge(state: string) {
         </div>
       </div>
 
+      <div v-if="status?.runtime?.scan?.running" class="card" style="border-color:var(--amber);">
+        <div class="flex between" style="font-size:13px;color:#fbbf24;margin-bottom:6px;">
+          <span>实时优选进行中: <strong>{{ status.runtime.scan.phase }}</strong> {{ status.runtime.scan.current_target }}</span>
+          <span>进度 {{ status.runtime.scan.done }}/{{ status.runtime.scan.total || '?' }} · 实时更新 {{ status.runtime.scan.discovered }} 条</span>
+        </div>
+        <div style="height:6px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden;">
+          <div :style="{width: status.runtime.scan.total ? Math.min(100, (status.runtime.scan.done/status.runtime.scan.total)*100)+'%' : '35%', height:'100%', background:'#fbbf24', transition:'width .3s'}"></div>
+        </div>
+      </div>
+
       <div class="card table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Endpoint</th><th>协议</th><th>SNI</th><th>Colo</th><th>隧道 RTT</th>
-              <th>丢包</th><th>带宽</th><th>综合分</th><th>巡检级别</th><th>状态</th><th>操作</th>
+              <th>Endpoint</th><th>协议</th><th>SNI</th><th>Colo</th><th>基础 RTT(初筛)</th><th>隧道 RTT</th>
+              <th>丢包</th><th>实测带宽</th><th>综合分</th><th>巡检级别</th><th>状态</th><th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -722,9 +838,10 @@ function slotBadge(state: string) {
               <td><span class="badge" :class="ep.transport==='h3'?'badge-purple':'badge-blue'">{{ ep.transport.toUpperCase() }}</span></td>
               <td class="mono muted">{{ ep.sni }}</td>
               <td>{{ ep.colo || '-' }}</td>
-              <td>{{ ep.tun_rtt_ms ? ep.tun_rtt_ms.toFixed(1)+' ms' : (ep.rtt_ms ? ep.rtt_ms.toFixed(1)+' ms' : '-') }}</td>
+              <td>{{ ep.rtt_ms ? ep.rtt_ms.toFixed(1)+' ms' : '-' }}</td>
+              <td><strong>{{ ep.tun_rtt_ms ? ep.tun_rtt_ms.toFixed(1)+' ms' : '-' }}</strong></td>
               <td>{{ ep.loss_pct }}%</td>
-              <td>{{ ep.speed_mbps ? ep.speed_mbps.toFixed(1)+' Mbps' : '-' }}</td>
+              <td style="color:#4ade80;">{{ ep.speed_mbps ? ep.speed_mbps.toFixed(1)+' Mbps' : '-' }}</td>
               <td><strong>{{ ep.score ? ep.score.toFixed(1) : '-' }}</strong></td>
               <td><span class="badge badge-muted">{{ ep.check_tier }}</span></td>
               <td>

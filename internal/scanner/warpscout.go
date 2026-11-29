@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,26 +20,93 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"golang.org/x/net/proxy"
 )
 
 type warpscoutEvent struct {
-	Type     string             `json:"type"`
+	Event    string             `json:"event"`
+	Type     string             `json:"type"` // fallback for older schemas
+	Phase    string             `json:"phase,omitempty"`
+	Done     int                `json:"done,omitempty"`
+	Total    int                `json:"total,omitempty"`
 	Endpoint *warpscoutEndpoint `json:"endpoint,omitempty"`
 	Message  string             `json:"message,omitempty"`
 }
 
 type warpscoutEndpoint struct {
-	Endpoint   string   `json:"endpoint"`
-	IP         string   `json:"ip"`
-	Port       int      `json:"port"`
-	SeenAs     *string  `json:"seen_as"`
-	Node       *string  `json:"node"`
-	NodeCity   *string  `json:"node_city"`
-	NodeCountry *string `json:"node_country"`
-	PingMs     *float64 `json:"ping_ms"`
-	TunPingMs  *float64 `json:"tun_ping_ms"`
-	LossPct    *float64 `json:"loss_pct"`
-	SpeedMbps  *float64 `json:"speed_mbps"`
+	Endpoint    string   `json:"endpoint"`
+	IP          string   `json:"ip"`
+	Port        int      `json:"port"`
+	SeenAs      *string  `json:"seen_as"`
+	Node        *string  `json:"node"`
+	NodeCity    *string  `json:"node_city"`
+	NodeCountry *string  `json:"node_country"`
+	PingMs      *float64 `json:"ping_ms"`
+	TunPingMs   *float64 `json:"tun_ping_ms"`
+	LossPct     *float64 `json:"loss_pct"`
+	SpeedMbps   *float64 `json:"speed_mbps"`
+}
+
+// ParseWarpscoutLine parses a single NDJSON line from `warpscout scan -stream-json`.
+func ParseWarpscoutLine(line, transport, sni string, cfg config.ConfigData) (eventName string, phase string, done, total int, ep *store.Endpoint, errMsg string) {
+	var ev warpscoutEvent
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		return "", "", 0, 0, nil, ""
+	}
+	eventName = ev.Event
+	if eventName == "" {
+		eventName = ev.Type
+	}
+	switch eventName {
+	case "progress":
+		return "progress", ev.Phase, ev.Done, ev.Total, nil, ""
+	case "error":
+		return "error", ev.Phase, ev.Done, ev.Total, nil, ev.Message
+	case "endpoint":
+		if ev.Endpoint == nil {
+			return "endpoint", ev.Phase, ev.Done, ev.Total, nil, ""
+		}
+		e := ev.Endpoint
+		ver := 4
+		if strings.Contains(e.IP, ":") {
+			ver = 6
+		}
+		out := &store.Endpoint{
+			IP:            e.IP,
+			Port:          e.Port,
+			IPVersion:     ver,
+			Transport:     transport,
+			SNI:           sni,
+			CheckTier:     "FULL",
+			Status:        "candidate",
+			LastCheckedAt: time.Now().Unix(),
+		}
+		if e.Node != nil {
+			out.Colo = *e.Node
+		}
+		if e.NodeCountry != nil {
+			out.Country = *e.NodeCountry
+		}
+		if e.SeenAs != nil {
+			out.SeenAs = *e.SeenAs
+		}
+		if e.PingMs != nil {
+			out.RTTMs = *e.PingMs
+		}
+		if e.TunPingMs != nil {
+			out.TunRTTMs = *e.TunPingMs
+		}
+		if e.LossPct != nil {
+			out.LossPct = *e.LossPct
+		}
+		if e.SpeedMbps != nil {
+			out.SpeedMbps = *e.SpeedMbps
+		}
+		out.Score = ComputeScore(*out, cfg.Scanner, cfg.Warp)
+		return "endpoint", ev.Phase, ev.Done, ev.Total, out, ""
+	default:
+		return eventName, ev.Phase, ev.Done, ev.Total, nil, ev.Message
+	}
 }
 
 // RunWarpscoutScan invokes vernette/warpscout with -stream-json when available to discover
@@ -52,6 +120,7 @@ func RunWarpscoutScan(
 	ipv6 bool,
 	withSpeed bool,
 	customTarget string,
+	onProgress func(phase string, done, total int),
 	onResult func(store.Endpoint),
 ) error {
 	if _, err := os.Stat(cfg.Paths.WarpscoutBin); err != nil {
@@ -66,7 +135,6 @@ func RunWarpscoutScan(
 		return err
 	}
 
-	// Ensure warpscout has an account file (register once if missing)
 	accPath := filepath.Join(workDir, "warpscout-account.json")
 	if _, err := os.Stat(accPath); os.IsNotExist(err) {
 		regCmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, "register")
@@ -130,53 +198,20 @@ func RunWarpscoutScan(
 		if line == "" {
 			continue
 		}
-		var ev warpscoutEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		if ev.Type == "endpoint" && ev.Endpoint != nil {
-			e := ev.Endpoint
-			ver := 4
-			if strings.Contains(e.IP, ":") {
-				ver = 6
+		evName, phase, done, total, ep, errMsg := ParseWarpscoutLine(line, transport, sni, cfg)
+		switch evName {
+		case "progress":
+			if onProgress != nil {
+				onProgress(phase, done, total)
 			}
-			ep := store.Endpoint{
-				IP:            e.IP,
-				Port:          e.Port,
-				IPVersion:     ver,
-				Transport:     transport,
-				SNI:           sni,
-				CheckTier:     "FULL",
-				Status:        "candidate",
-				LastCheckedAt: time.Now().Unix(),
+		case "endpoint":
+			if ep != nil && onResult != nil {
+				onResult(*ep)
 			}
-			if e.Node != nil {
-				ep.Colo = *e.Node
+		case "error":
+			if errMsg != "" {
+				bus.Warnf("scanner", "warpscout error: %s", errMsg)
 			}
-			if e.NodeCountry != nil {
-				ep.Country = *e.NodeCountry
-			}
-			if e.SeenAs != nil {
-				ep.SeenAs = *e.SeenAs
-			}
-			if e.PingMs != nil {
-				ep.RTTMs = *e.PingMs
-			}
-			if e.TunPingMs != nil {
-				ep.TunRTTMs = *e.TunPingMs
-			}
-			if e.LossPct != nil {
-				ep.LossPct = *e.LossPct
-			}
-			if e.SpeedMbps != nil {
-				ep.SpeedMbps = *e.SpeedMbps
-			}
-			ep.Score = ComputeScore(ep, cfg.Scanner, cfg.Warp)
-			if onResult != nil {
-				onResult(ep)
-			}
-		} else if ev.Type == "error" && ev.Message != "" {
-			bus.Warnf("scanner", "warpscout error: %s", ev.Message)
 		}
 	}
 
@@ -209,7 +244,21 @@ func FindWorkingSNI(ctx context.Context, cfg config.ConfigData, proto string) (s
 	return "", fmt.Errorf("no working SNI found in output")
 }
 
-// ProbeTLSHandshake performs a rate-limited TCP + TLS ALPN h2 handshake to quickly pre-screen H2 endpoints.
+// ProbeTCP1RTT performs a fast 1-RTT TCP SYN-ACK check for Stage 1 endpoint latency pre-screening.
+func ProbeTCP1RTT(ctx context.Context, ip string, port int, timeout time.Duration) (float64, error) {
+	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+	start := time.Now()
+	d := &net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return 0, err
+	}
+	rtt := float64(time.Since(start).Microseconds()) / 1000.0
+	_ = conn.Close()
+	return rtt, nil
+}
+
+// ProbeTLSHandshake performs a rate-limited TCP + TLS ALPN h2 handshake to verify H2 MASQUE support.
 func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, timeout time.Duration) (float64, error) {
 	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	start := time.Now()
@@ -222,13 +271,11 @@ func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, tim
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         sni,
-		InsecureSkipVerify: true, // MASQUE uses pinned ECDSA endpoint public key internally
+		InsecureSkipVerify: true,
 		NextProtos:         []string{"h2", "http/1.1"},
 	})
 	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		// Cloudflare MASQUE H2 endpoints require mTLS client certs, so TLS 1.3
-		// "certificate required" proves the endpoint is a live MASQUE H2 server.
 		if !strings.Contains(strings.ToLower(err.Error()), "certificate required") {
 			return 0, err
 		}
@@ -238,13 +285,37 @@ func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, tim
 }
 
 // ProbeThroughSocks verifies real HTTP/HTTPS traffic through a running usque SOCKS5 port
-// and extracts Cloudflare edge Colo and client exit IP from /cdn-cgi/trace.
+// using a keep-alive connection so the returned rttMs reflects steady-state 1-RTT latency
+// inside the tunnel rather than multi-RTT cold-start TLS handshake overhead.
 func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs float64, colo, exitIP, loc string, err error) {
 	if traceURL == "" {
 		traceURL = "https://www.cloudflare.com/cdn-cgi/trace"
 	}
-	client := NewHTTPClient(socksAddr, "", 12*time.Second)
-	start := time.Now()
+
+	dialer, dErr := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	if dErr != nil {
+		return 0, "", "", "", dErr
+	}
+	tr := &http.Transport{
+		DisableKeepAlives: false,
+		MaxIdleConns:      4,
+	}
+	if cd, ok := dialer.(proxy.ContextDialer); ok {
+		tr.DialContext = cd.DialContext
+	} else {
+		tr.DialContext = func(c context.Context, network, addr string) (net.Conn, error) {
+			return dialer.Dial(network, addr)
+		}
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   12 * time.Second,
+		Transport: tr,
+	}
+
+	// Request #1: establish/warm MASQUE + TLS session and parse trace info
+	start1 := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
 		return 0, "", "", "", err
@@ -261,23 +332,7 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 	if resp.StatusCode >= 400 {
 		return 0, "", "", "", fmt.Errorf("trace status %d", resp.StatusCode)
 	}
-	rttMs = float64(time.Since(start).Microseconds()) / 1000.0
-
-	// If cold-start MASQUE handshake inflated the first RTT (>2s), take one quick
-	// follow-up sample over the now-warm tunnel for accurate steady-state RTT.
-	if rttMs > 2000 && ctx.Err() == nil {
-		warmStart := time.Now()
-		req2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
-		if err2 == nil {
-			if resp2, err2 := client.Do(req2); err2 == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
-				_ = resp2.Body.Close()
-				if resp2.StatusCode < 400 {
-					rttMs = float64(time.Since(warmStart).Microseconds()) / 1000.0
-				}
-			}
-		}
-	}
+	coldRTT := float64(time.Since(start1).Microseconds()) / 1000.0
 
 	for _, line := range strings.Split(string(body), "\n") {
 		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
@@ -293,6 +348,32 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 			loc = kv[1]
 		}
 	}
+
+	// Requests #2 and #3: reuse keep-alive connection on the same Cloudflare edge to measure true 1-RTT inside tunnel
+	var samples []float64
+	for i := 0; i < 2 && ctx.Err() == nil; i++ {
+		s := time.Now()
+		r2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+		if err2 != nil {
+			continue
+		}
+		resp2, err2 := client.Do(r2)
+		if err2 != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
+		_ = resp2.Body.Close()
+		if resp2.StatusCode < 400 {
+			samples = append(samples, float64(time.Since(s).Microseconds())/1000.0)
+		}
+	}
+
+	if len(samples) > 0 {
+		sort.Float64s(samples)
+		rttMs = samples[0] // lowest warm keep-alive 1-RTT sample
+	} else {
+		rttMs = coldRTT
+	}
 	return rttMs, colo, exitIP, loc, nil
 }
 
@@ -301,7 +382,7 @@ func MeasureSpeedThroughSocks(ctx context.Context, socksAddr, speedURL string) (
 	if speedURL == "" {
 		speedURL = "https://speed.cloudflare.com/__down?bytes=2097152"
 	}
-	client := NewHTTPClient(socksAddr, "", 12*time.Second)
+	client := NewHTTPClient(socksAddr, "", 15*time.Second)
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, speedURL, nil)
 	if err != nil {

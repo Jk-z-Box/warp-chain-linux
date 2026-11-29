@@ -77,6 +77,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/status", auth(s.handleStatus))
 	mux.HandleFunc("POST /api/warp/register", auth(s.handleWarpRegister))
 	mux.HandleFunc("POST /api/warp/switch", auth(s.handleWarpSwitch))
+	mux.HandleFunc("POST /api/warp/speedtest", auth(s.handleWarpSpeedtest))
 	mux.HandleFunc("POST /api/service/reload", auth(s.handleServiceReload))
 	mux.HandleFunc("GET /api/connections", auth(s.handleConnections))
 	mux.HandleFunc("DELETE /api/connections/{id}", auth(s.handleCloseConnection))
@@ -361,6 +362,15 @@ func (s *Server) handleWarpSwitch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "slot": info})
 }
 
+func (s *Server) handleWarpSpeedtest(w http.ResponseWriter, r *http.Request) {
+	mbps, err := s.monitor.MeasureActiveSpeed(r.Context())
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "speed_mbps": mbps})
+}
+
 func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
 	if err := s.applySingbox(r.Context()); err != nil {
 		writeError(w, 500, err.Error())
@@ -401,15 +411,23 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 	ch, unsub := s.bus.Subscribe()
 	defer unsub()
 
+	evCh, unsubEv := s.monitor.SubscribeEvents()
+	defer unsubEv()
+
 	// Send initial recent logs + runtime state
+	initConns, _ := s.singbox.Clash().GetConnections(r.Context())
 	_ = conn.WriteJSON(map[string]any{
-		"type":    "init",
-		"logs":    s.bus.Recent("all", 80),
-		"runtime": s.monitor.State(),
+		"type":        "init",
+		"logs":        s.bus.Recent("all", 80),
+		"runtime":     s.monitor.State(),
+		"connections": initConns,
 	})
 
-	tick := time.NewTicker(2 * time.Second)
+	tick := time.NewTicker(1 * time.Second)
 	defer tick.Stop()
+
+	var prevUp, prevDown float64
+	var prevAt time.Time
 
 	for {
 		select {
@@ -420,12 +438,56 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 			if err := conn.WriteJSON(map[string]any{"type": "log", "entry": entry}); err != nil {
 				return
 			}
+		case ev, ok := <-evCh:
+			if !ok {
+				return
+			}
+			if err := conn.WriteJSON(ev); err != nil {
+				return
+			}
 		case <-tick.C:
 			conns, _ := s.singbox.Clash().GetConnections(r.Context())
+			now := time.Now()
+			var upTotal, downTotal float64
+			activeCount := 0
+			if conns != nil {
+				if v, ok := conns["uploadTotal"].(float64); ok {
+					upTotal = v
+				}
+				if v, ok := conns["downloadTotal"].(float64); ok {
+					downTotal = v
+				}
+				if list, ok := conns["connections"].([]any); ok {
+					activeCount = len(list)
+				}
+			}
+			var upBps, downBps float64
+			if !prevAt.IsZero() {
+				dt := now.Sub(prevAt).Seconds()
+				if dt > 0 {
+					if upTotal >= prevUp {
+						upBps = (upTotal - prevUp) / dt
+					}
+					if downTotal >= prevDown {
+						downBps = (downTotal - prevDown) / dt
+					}
+				}
+			}
+			prevUp = upTotal
+			prevDown = downTotal
+			prevAt = now
+
 			if err := conn.WriteJSON(map[string]any{
 				"type":        "tick",
 				"runtime":     s.monitor.State(),
 				"connections": conns,
+				"traffic": map[string]any{
+					"up_bps":         upBps,
+					"down_bps":       downBps,
+					"upload_total":   upTotal,
+					"download_total": downTotal,
+					"active_count":   activeCount,
+				},
 			}); err != nil {
 				return
 			}
@@ -755,8 +817,14 @@ func (s *Server) handleImportOutbounds(w http.ResponseWriter, r *http.Request) {
 	payload := req.Payload
 	if req.SubURL != "" {
 		snap := s.cfg.Snapshot()
-		client := scanner.NewHTTPClient(s.usque.ActiveSOCKSAddr(), snap.Network.BootstrapProxy, 15*time.Second)
-		resp, err := client.Get(req.SubURL)
+		client := scanner.NewHTTPClient(s.usque.ActiveSOCKSAddr(), snap.Network.BootstrapProxy, 40*time.Second)
+		subReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, req.SubURL, nil)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		subReq.Header.Set("User-Agent", "v2rayN/6.0")
+		resp, err := client.Do(subReq)
 		if err != nil {
 			writeError(w, 500, "fetch subscription failed: "+err.Error())
 			return

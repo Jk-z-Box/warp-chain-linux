@@ -127,7 +127,7 @@ func Default() *AppConfig {
 			ScanIntervalMin:   30,
 			MaxConcurrency:    16,
 			RateLimitPPS:      25,
-			MaxRTTMs:          250,
+			MaxRTTMs:          500,
 			MaxLossPct:        10,
 			MinSpeedMbps:      5,
 			SpeedTestTopK:     8,
@@ -225,7 +225,7 @@ func (c *AppConfig) EnsureDefaults() {
 		c.Scanner.RateLimitPPS = 25
 	}
 	if c.Scanner.MaxRTTMs <= 0 {
-		c.Scanner.MaxRTTMs = 250
+		c.Scanner.MaxRTTMs = 500
 	}
 	if c.Scanner.SpeedTestTopK <= 0 {
 		c.Scanner.SpeedTestTopK = 8
