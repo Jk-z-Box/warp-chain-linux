@@ -175,6 +175,15 @@ func (m *Monitor) emitEvent(ev map[string]any) {
 	m.evMu.Unlock()
 }
 
+func transportQueryFilter(pref string) string {
+	switch pref {
+	case "wg", "h3", "h2":
+		return pref
+	default:
+		return "all"
+	}
+}
+
 func (m *Monitor) canUseTransport(transport string) bool {
 	if transport == "wg" {
 		return m.usque.HasWGAccount()
@@ -340,11 +349,11 @@ func epAddrOrZero(ip string) netip.Addr {
 }
 
 func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
-	eps, err := m.store.ListEndpoints("all", "all", 1500)
+	snap := m.cfg.Snapshot()
+	eps, err := m.store.ListEndpoints("all", transportQueryFilter(snap.Warp.TransportPref), 1500)
 	if err != nil || len(eps) == 0 {
 		return fmt.Errorf("no endpoints in database")
 	}
-	snap := m.cfg.Snapshot()
 	var filtered []store.Endpoint
 	for _, ep := range eps {
 		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" {
@@ -561,9 +570,14 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 				ep.SeenAs = loc
 			}
 			ep.Status = "active"
-			ep.InPool = true
-			if ep.PoolRole == "" {
-				ep.PoolRole = "pool"
+			if m.allowsEndpoint(*ep, snap) {
+				ep.InPool = true
+				if ep.PoolRole == "" {
+					ep.PoolRole = "pool"
+				}
+			} else {
+				ep.InPool = false
+				ep.PoolRole = ""
 			}
 			ep.Score = ComputeScore(*ep, snap.Scanner, snap.Warp)
 			_ = m.store.SaveEndpointMetrics(ep)
@@ -857,8 +871,8 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 			}
 		}
 	}
-	// 2. Fallback to compatible verified candidates across full DB (limit 1500 so IPv6 rows past #100 are found)
-	eps, err := m.store.ListEndpoints("candidate", "all", 1500)
+	// 2. Fallback to compatible verified candidates across full DB (limit 1500 filtered by transport preference)
+	eps, err := m.store.ListEndpoints("candidate", transportQueryFilter(snap.Warp.TransportPref), 1500)
 	if err != nil {
 		return
 	}
@@ -1087,21 +1101,29 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 			stageName := "l2_" + proto
 			if runV4 {
 				updateProgress(stageName, 0, 0, "")
-				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, false, "",
+				v4Ctx, v4Cancel := context.WithTimeout(ctx, 75*time.Second)
+				_ = RunWarpscoutScan(v4Ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, false, "",
 					func(phase string, done, total int) {
 						updateProgress(stageName+"_"+phase, done, total, "")
 					},
 					recordValid,
 				)
+				v4Cancel()
 			}
 			if runV6 && ctx.Err() == nil {
 				updateProgress(stageName+"_v6", 0, 0, "")
-				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, false, "",
+				v6Timeout := 75 * time.Second
+				if proto == "wg" {
+					v6Timeout = 45 * time.Second
+				}
+				v6Ctx, v6Cancel := context.WithTimeout(ctx, v6Timeout)
+				_ = RunWarpscoutScan(v6Ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, false, "",
 					func(phase string, done, total int) {
 						updateProgress(stageName+"_v6_"+phase, done, total, "")
 					},
 					recordValid,
 				)
+				v6Cancel()
 			}
 		}
 
@@ -1203,7 +1225,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	// Supplement from existing verified DB candidates (TunRTTMs > 0) if this scan found fewer than ValidIPCount
 	validMu.Lock()
 	if len(validMap) < snap.Scanner.ValidIPCount {
-		if dbVerified, err := m.store.ListEndpoints("all", "all", 200); err == nil {
+		if dbVerified, err := m.store.ListEndpoints("all", transportQueryFilter(snap.Warp.TransportPref), 300); err == nil {
 			for _, ep := range dbVerified {
 				if len(validMap) >= snap.Scanner.ValidIPCount {
 					break

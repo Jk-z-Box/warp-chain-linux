@@ -166,7 +166,10 @@ func RunWarpscoutScanWithOpts(
 		}
 	}
 
-	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "5", "-stream-json", "-no-report"}
+	args := []string{"scan", "-p", proto, "-tun-ping-count", "5", "-stream-json", "-no-report"}
+	if !(proto == "wg" && opts.IPv6) {
+		args = append(args, "-P")
+	}
 	if proto != "wg" && sni != "" {
 		args = append(args, "-masque-sni", sni)
 	}
@@ -277,7 +280,11 @@ func RunWarpscoutScan(
 	}
 	samplePerNet := 0
 	if proto == "wg" {
-		samplePerNet = 3
+		if ipv6 {
+			samplePerNet = 2
+		} else {
+			samplePerNet = 3
+		}
 		sni = ""
 	}
 	return RunWarpscoutScanWithOpts(ctx, cfg, bus, WarpscoutOptions{
