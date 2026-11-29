@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -9,16 +10,31 @@ import (
 )
 
 func TestParseEndpointPool(t *testing.T) {
-	jsonPayload := `{"ipv4": ["162.159.198.1:443", "162.159.198.2:8443"], "ipv6": ["[2606:4700:103::1]:443"]}`
+	jsonPayload := `{"ipv4": ["162.159.198.1:443", "162.159.198.2:8443"], "ipv6": ["[2606:4700:103::1]:443", "[2606:4700:104::2]:443"]}`
 	eps := ParseEndpointPool(jsonPayload, "consumer-masque.cloudflareclient.com", 1, 16)
 	if len(eps) < 4 {
 		t.Fatalf("expected >=4 endpoints parsed from JSON, got %d", len(eps))
 	}
+	for _, ep := range eps {
+		if ep.Transport == "h2" && (ep.IP == "162.159.198.1" || ep.IP == "2606:4700:103::1") {
+			t.Fatalf("invalid .1/::1 H2 endpoint leaked into pool: %+v", ep)
+		}
+	}
+
+	if IsValidMASQUEEndpoint(netip.MustParseAddr("162.159.198.1"), "h2") {
+		t.Fatal("162.159.198.1 must not be valid for H2")
+	}
+	if !IsValidMASQUEEndpoint(netip.MustParseAddr("162.159.198.1"), "h3") {
+		t.Fatal("162.159.198.1 must be valid for H3")
+	}
+	if !IsValidMASQUEEndpoint(netip.MustParseAddr("162.159.199.42"), "h2") {
+		t.Fatal("162.159.199.42 must be valid for H2")
+	}
 
 	cidrPayload := "162.159.198.0/24\n2606:4700:103::1"
-	eps2 := ParseEndpointPool(cidrPayload, "", 1, 10)
-	if len(eps2) < 10 {
-		t.Fatalf("expected >=10 endpoints from CIDR, got %d", len(eps2))
+	eps2 := ParseEndpointPool(cidrPayload, "", 1, 256)
+	if len(eps2) < 250 {
+		t.Fatalf("expected >=250 endpoints from /24 CIDR, got %d", len(eps2))
 	}
 }
 

@@ -438,6 +438,7 @@ Type=simple
 ExecStart=${BIN_DIR}/warp-chain-d --config ${CONFIG_DIR}/config.json
 Restart=always
 RestartSec=3
+TimeoutStopSec=10
 LimitNOFILE=1048576
 
 [Install]

@@ -495,44 +495,30 @@ func (m *Manager) ActivateEndpoint(
 	probeFn func(ctx context.Context, socksAddr string) error,
 	switchFn func(ctx context.Context, slotTag string) error,
 ) (*SlotInfo, error) {
-	m.mu.Lock()
-	oldPrimary := m.primary
-	// Check if already running on standby slot
-	for i := 1; i <= 3; i++ {
-		sl := m.slots[i]
-		if sl.info.State == SlotReady && sl.info.Endpoint != nil &&
-			sl.info.Endpoint.IP == ep.IP && sl.info.Endpoint.Port == ep.Port &&
-			sl.info.Endpoint.Transport == ep.Transport && sl.info.Endpoint.SNI == ep.SNI {
-			tag := sl.info.Tag
-			addr := fmt.Sprintf("127.0.0.1:%d", sl.info.Port)
-			m.mu.Unlock()
-			if probeFn != nil {
-				if err := probeFn(ctx, addr); err != nil {
-					goto freshStart
-				}
-			}
+	if existingIdx, existingTag, existingAddr := m.findReadySlot(ep); existingIdx != 0 {
+		if probeFn == nil || probeFn(ctx, existingAddr) == nil {
 			if switchFn != nil {
-				if err := switchFn(ctx, tag); err != nil {
+				if err := switchFn(ctx, existingTag); err != nil {
 					return nil, err
 				}
 			}
 			m.mu.Lock()
-			if oldPrimary != 0 && oldPrimary != i {
+			oldPrimary := m.primary
+			if oldPrimary != 0 && oldPrimary != existingIdx {
 				m.slots[oldPrimary].info.Role = "standby"
 				m.standby = oldPrimary
 			}
-			m.slots[i].info.Role = "primary"
-			m.primary = i
-			infoCopy := m.slots[i].info
+			m.slots[existingIdx].info.Role = "primary"
+			m.primary = existingIdx
+			infoCopy := m.slots[existingIdx].info
 			m.mu.Unlock()
 			return &infoCopy, nil
 		}
 	}
 
-freshStart:
 	m.mu.Lock()
 	newSlot := m.pickFreeSlotLocked()
-	oldPrimary = m.primary
+	oldPrimary := m.primary
 	m.mu.Unlock()
 
 	info, err := m.StartSlot(ctx, newSlot, ep, "staging")
@@ -565,6 +551,20 @@ freshStart:
 		m.DrainSlot(oldPrimary, 30*time.Second)
 	}
 	return &infoCopy, nil
+}
+
+func (m *Manager) findReadySlot(ep store.Endpoint) (int, string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := 1; i <= 3; i++ {
+		sl := m.slots[i]
+		if sl.info.State == SlotReady && sl.info.Endpoint != nil &&
+			sl.info.Endpoint.IP == ep.IP && sl.info.Endpoint.Port == ep.Port &&
+			sl.info.Endpoint.Transport == ep.Transport && sl.info.Endpoint.SNI == ep.SNI {
+			return i, sl.info.Tag, fmt.Sprintf("127.0.0.1:%d", sl.info.Port)
+		}
+	}
+	return 0, "", ""
 }
 
 // EnsureStandby starts a standby usque slot on a free slot index.

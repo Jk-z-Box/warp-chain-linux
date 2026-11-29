@@ -698,6 +698,7 @@ function slotBadge(state: string) {
           <button class="btn" @click="findSNI">Find-SNI</button>
         </div>
         <div class="flex gap-2 wrap">
+          <span class="badge badge-muted">共 {{ endpoints.length }} 条</span>
           <button class="btn" @click="syncSources">同步 GitHub 池</button>
           <button class="btn" @click="epImportModal=true">导入 IP/CIDR</button>
           <button class="btn" @click="srcModal=true">管理源 ({{ sources.length }})</button>
@@ -918,7 +919,7 @@ function slotBadge(state: string) {
         </div>
         <div class="form-row"><label>名称</label><input class="input" v-model="newSource.name" /></div>
         <div class="form-row"><label>类型</label>
-          <select class="input" v-model="newSource.type"><option value="github_url">GitHub / HTTP URL</option><option value="custom">自定义文本/CIDR</option></select>
+          <select class="input" v-model="newSource.type"><option value="github_url">GitHub / HTTP URL</option><option value="preset_domains">预设域名列表 (AAAA)</option><option value="custom">自定义文本/CIDR</option></select>
         </div>
         <div class="form-row"><label>URL 或 CIDR 内容</label><textarea class="input" rows="3" v-model="newSource.url_or_content"></textarea></div>
         <div class="flex gap-2" style="justify-content:flex-end;">

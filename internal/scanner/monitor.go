@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/singbox"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
@@ -48,6 +50,8 @@ type Monitor struct {
 	singbox      *singbox.Manager
 	bus          *logbus.Bus
 	version      string
+	hasIPv4      bool
+	hasIPv6      bool
 	scan         ScanProgress
 	scanCancel   context.CancelFunc
 	lastSwitchAt time.Time
@@ -58,6 +62,12 @@ type Monitor struct {
 }
 
 func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *singbox.Manager, bus *logbus.Bus, version string) *Monitor {
+	dCtx, dCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	host := sysnet.Detect(dCtx)
+	dCancel()
+	if !host.HasIPv4 && !host.HasIPv6 {
+		host.HasIPv4 = true
+	}
 	return &Monitor{
 		cfg:     cfg,
 		store:   st,
@@ -65,9 +75,33 @@ func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *s
 		singbox: sb,
 		bus:     bus,
 		version: version,
+		hasIPv4: host.HasIPv4,
+		hasIPv6: host.HasIPv6,
 		scan: ScanProgress{
 			TodayDate: time.Now().Format("2006-01-02"),
 		},
+	}
+}
+
+func (m *Monitor) allowsEndpoint(ep store.Endpoint, snap config.ConfigData) bool {
+	if ep.Status == "banned" {
+		return false
+	}
+	switch snap.Warp.IPMode {
+	case "ipv4":
+		return ep.IPVersion == 4
+	case "ipv6":
+		return ep.IPVersion == 6
+	case "dual":
+		return true
+	default: // auto
+		if ep.IPVersion == 6 && !m.hasIPv6 {
+			return false
+		}
+		if ep.IPVersion == 4 && !m.hasIPv4 {
+			return false
+		}
+		return true
 	}
 }
 
@@ -115,8 +149,8 @@ func (m *Monitor) loop(ctx context.Context) {
 		case <-healthTick.C:
 			if m.usque.HasAccount() {
 				m.runHealthCycle(ctx)
-				m.PersistState()
 			}
+			m.PersistState()
 			// Check periodic scan due
 			m.mu.Lock()
 			last := m.scan.LastScanAt
@@ -129,47 +163,69 @@ func (m *Monitor) loop(ctx context.Context) {
 	}
 }
 
+func epAddrOrZero(ip string) netip.Addr {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr
+}
+
 func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
-	eps, err := m.store.ListEndpoints("all", "all", 20)
+	eps, err := m.store.ListEndpoints("all", "all", 1500)
 	if err != nil || len(eps) == 0 {
 		return fmt.Errorf("no endpoints in database")
 	}
 	snap := m.cfg.Snapshot()
+	var filtered []store.Endpoint
+	for _, ep := range eps {
+		if !m.allowsEndpoint(ep, snap) {
+			continue
+		}
+		if !IsValidMASQUEEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
+			continue
+		}
+		filtered = append(filtered, ep)
+	}
+	if len(filtered) == 0 {
+		return fmt.Errorf("no compatible endpoints for host IP stack")
+	}
+
+	// Prioritize scored endpoints or canonical .2:443 seeds
 	var primary *store.Endpoint
 	var standby *store.Endpoint
-
-	for i := range eps {
-		ep := eps[i]
-		if ep.Status == "banned" {
-			continue
-		}
-		if snap.Warp.IPMode == "ipv4" && ep.IPVersion == 6 {
-			continue
-		}
-		if snap.Warp.IPMode == "ipv6" && ep.IPVersion == 4 {
-			continue
-		}
-		if primary == nil {
-			primary = &ep
-			continue
-		}
-		if standby == nil && ep.Transport != primary.Transport {
-			standby = &ep
+	for i := range filtered {
+		ep := filtered[i]
+		if primary == nil && (ep.Score > 0 || (ep.Port == 443 && (ep.IP == "162.159.198.2" || ep.IP == "162.159.199.2" || ep.IP == "2606:4700:103::2"))) {
+			cp := ep
+			primary = &cp
+			break
 		}
 	}
 	if primary == nil {
-		primary = &eps[0]
+		cp := filtered[0]
+		primary = &cp
 	}
 
 	if _, err := m.ActivateEndpoint(ctx, *primary, "Initial startup activation"); err != nil {
-		// Fallback to any H2 or H3 seed
-		for i := range eps {
-			if eps[i].ID != primary.ID && eps[i].Status != "banned" {
-				if _, err2 := m.ActivateEndpoint(ctx, eps[i], "Initial startup fallback"); err2 == nil {
-					primary = &eps[i]
-					err = nil
-					break
-				}
+		// Try up to 6 diverse fallbacks (including H2 and alt ports)
+		tried := 0
+		for i := range filtered {
+			if filtered[i].ID == primary.ID {
+				continue
+			}
+			if filtered[i].Port != 443 && filtered[i].Score == 0 && tried < 2 {
+				continue
+			}
+			tried++
+			if _, err2 := m.ActivateEndpoint(ctx, filtered[i], "Initial startup fallback"); err2 == nil {
+				cp := filtered[i]
+				primary = &cp
+				err = nil
+				break
+			}
+			if tried >= 6 {
+				break
 			}
 		}
 		if err != nil {
@@ -177,6 +233,14 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 		}
 	}
 
+	for i := range filtered {
+		ep := filtered[i]
+		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.Score > 0 || ep.Port == 443) {
+			cp := ep
+			standby = &cp
+			break
+		}
+	}
 	if standby != nil {
 		if _, err := m.usque.EnsureStandby(ctx, *standby); err == nil {
 			standby.Status = "standby"
@@ -312,7 +376,7 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 	}
 
 	// 2. Check cooldown recovery
-	eps, err := m.store.ListEndpoints("all", "all", 100)
+	eps, err := m.store.ListEndpoints("all", "all", 1500)
 	if err != nil {
 		return
 	}
@@ -325,7 +389,7 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 			ep.CheckTier = "FULL"
 			_ = m.store.SaveEndpointMetrics(&ep)
 		}
-		if ep.Status == "candidate" && (bestCandidate == nil || ep.Score > bestCandidate.Score) {
+		if ep.Status == "candidate" && m.allowsEndpoint(ep, snap) && (bestCandidate == nil || ep.Score > bestCandidate.Score) {
 			cp := ep
 			bestCandidate = &cp
 		}
@@ -459,7 +523,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 					updateProgress("warpscout_" + proto)
 				}
 			})
-			if snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" {
+			if m.hasIPv6 && (snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto") {
 				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, withSpeed, "", func(ep store.Endpoint) {
 					if err := m.store.UpsertEndpoint(&ep); err == nil {
 						discovered++
@@ -473,14 +537,11 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	// Phase 2: Rate-limited TLS pre-screen for remaining H2 candidates in DB
 	if ctx.Err() == nil {
 		updateProgress("probing_pool")
-		eps, err := m.store.ListEndpoints("candidate", "h2", 80)
+		eps, err := m.store.ListEndpoints("candidate", "h2", 200)
 		if err == nil && len(eps) > 0 {
 			var mu sync.Mutex
 			RateLimitedBatch(ctx, eps, snap.Scanner.MaxConcurrency, snap.Scanner.RateLimitPPS, func(ep store.Endpoint) {
-				if snap.Warp.IPMode == "ipv4" && ep.IPVersion == 6 {
-					return
-				}
-				if snap.Warp.IPMode == "ipv6" && ep.IPVersion == 4 {
+				if !m.allowsEndpoint(ep, snap) {
 					return
 				}
 				rtt, err := ProbeTLSHandshake(ctx, ep.IP, ep.Port, ep.SNI, 2500*time.Millisecond)

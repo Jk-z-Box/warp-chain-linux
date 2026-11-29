@@ -159,17 +159,33 @@ func (s *Store) migrate() error {
 
 func (s *Store) seedDefaults() error {
 	now := NowUnix()
+
+	// Clean up .1 / ::1 H2 rows that are invalid for MASQUE HTTP/2 (they serve normal HTTPS certs)
+	_, _ = s.db.Exec(`DELETE FROM endpoints WHERE transport='h2' AND ip IN ('162.159.197.1','162.159.198.1','162.159.199.1','2606:4700:102::1','2606:4700:103::1','2606:4700:104::1')`)
+
 	sources := []EndpointSource{
 		{
-			Name:         "MASQUE Builtin IPv4 Pool",
+			Name:         "MASQUE Official IPv4 Consumer/Plus",
 			Type:         "builtin_cidr",
 			URLOrContent: "162.159.198.0/24\n162.159.199.0/24",
 			Enabled:      true,
 		},
 		{
-			Name:         "MASQUE Builtin IPv6 Pool",
+			Name:         "MASQUE Official IPv4 ZeroTrust",
 			Type:         "builtin_cidr",
-			URLOrContent: "2606:4700:103::1\n2606:4700:103::2\n2606:4700:104::1\n2606:4700:104::2",
+			URLOrContent: "162.159.197.0/24",
+			Enabled:      true,
+		},
+		{
+			Name:         "MASQUE Official IPv6 Subnets",
+			Type:         "builtin_cidr",
+			URLOrContent: "2606:4700:103::/48\n2606:4700:104::/48\n2606:4700:102::/48",
+			Enabled:      true,
+		},
+		{
+			Name:         "usque-app IPv6 Regional Presets (US/DE/FI)",
+			Type:         "preset_domains",
+			URLOrContent: "us.v6.free.orangesky.dev\nde.v6.free.orangesky.dev\nfi.v6.free.orangesky.dev\nus.v6.plus.orangesky.dev\nde.v6.plus.orangesky.dev\nfi.v6.plus.orangesky.dev\nus.v6.zt.orangesky.dev\nde.v6.zt.orangesky.dev\nfi.v6.zt.orangesky.dev",
 			Enabled:      true,
 		},
 		{
@@ -202,35 +218,74 @@ func (s *Store) seedDefaults() error {
 		return err
 	}
 
-	// Seed initial MASQUE seed endpoints so cold start works immediately before first full scan
-	seeds := []struct {
-		ip        string
-		port      int
-		ipVer     int
-		transport string
-	}{
-		{"162.159.198.1", 443, 4, "h3"},
-		{"162.159.198.2", 443, 4, "h3"},
-		{"162.159.198.1", 8443, 4, "h3"},
-		{"162.159.198.2", 4443, 4, "h3"},
-		{"162.159.198.1", 443, 4, "h2"},
-		{"162.159.198.2", 443, 4, "h2"},
-		{"162.159.199.1", 443, 4, "h2"},
-		{"162.159.199.2", 443, 4, "h2"},
-		{"2606:4700:103::1", 443, 6, "h3"},
-		{"2606:4700:103::2", 443, 6, "h3"},
-		{"2606:4700:103::1", 443, 6, "h2"},
-		{"2606:4700:104::1", 443, 6, "h2"},
+	// Seed complete official Cloudflare MASQUE & usque-app endpoint catalog in one transaction.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	for _, sd := range seeds {
-		if _, err := s.db.Exec(
-			`INSERT OR IGNORE INTO endpoints(ip, port, ip_version, transport, sni, status, check_tier, source_id) VALUES(?, ?, ?, ?, 'consumer-masque.cloudflareclient.com', 'candidate', 'FULL', 1)`,
-			sd.ip, sd.port, sd.ipVer, sd.transport,
-		); err != nil {
-			return err
+	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO endpoints(ip, port, ip_version, transport, sni, status, check_tier, source_id) VALUES(?, ?, ?, ?, 'consumer-masque.cloudflareclient.com', 'candidate', 'FULL', 1)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+
+	insertSeed := func(ip string, port, ver int, trans string) {
+		_, _ = stmt.Exec(ip, port, ver, trans)
+	}
+
+	h3Ports := []int{443, 500, 1701, 2408, 4443, 4500, 8095, 8443}
+	h2AltPorts := []int{443, 4443, 8443, 8095, 1701, 500, 4500}
+
+	// 1. Official IPv4 H3 hosts (.1 and .2 across .198, .199, .197) x all 8 official UDP ports
+	for _, ip := range []string{
+		"162.159.198.2", "162.159.198.1",
+		"162.159.199.2", "162.159.199.1",
+		"162.159.197.2", "162.159.197.1",
+	} {
+		for _, p := range h3Ports {
+			insertSeed(ip, p, 4, "h3")
 		}
 	}
-	return nil
+
+	// 2. Official IPv6 H3 hosts (::1 and ::2 across 103, 104, 102) x all 8 official UDP ports
+	for _, ip := range []string{
+		"2606:4700:103::2", "2606:4700:103::1",
+		"2606:4700:104::2", "2606:4700:104::1",
+		"2606:4700:102::2", "2606:4700:102::1",
+	} {
+		for _, p := range h3Ports {
+			insertSeed(ip, p, 6, "h3")
+		}
+	}
+
+	// 3. Full IPv4 H2 pools (.2..254) for Consumer/Plus (198, 199) + ZeroTrust (.2..16 in 197)
+	for _, third := range []int{198, 199} {
+		for last := 2; last <= 254; last++ {
+			insertSeed(fmt.Sprintf("162.159.%d.%d", third, last), 443, 4, "h2")
+		}
+		for _, p := range h2AltPorts {
+			insertSeed(fmt.Sprintf("162.159.%d.2", third), p, 4, "h2")
+		}
+	}
+	for last := 2; last <= 16; last++ {
+		insertSeed(fmt.Sprintf("162.159.197.%d", last), 443, 4, "h2")
+	}
+	for _, p := range h2AltPorts {
+		insertSeed("162.159.197.2", p, 4, "h2")
+	}
+
+	// 4. Official IPv6 H2 hosts (::2..::10 across 103, 104, 102)
+	for _, prefix := range []string{"2606:4700:103::", "2606:4700:104::", "2606:4700:102::"} {
+		for last := 2; last <= 10; last++ {
+			insertSeed(fmt.Sprintf("%s%x", prefix, last), 443, 6, "h2")
+		}
+		for _, p := range h2AltPorts {
+			insertSeed(prefix+"2", p, 6, "h2")
+		}
+	}
+
+	return tx.Commit()
 }
 
 func boolToInt(b bool) int {

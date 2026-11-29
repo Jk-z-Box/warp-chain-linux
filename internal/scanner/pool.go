@@ -19,7 +19,70 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-var masquePorts = []int{443, 4443, 8443, 500, 1701, 4500}
+// OfficialMASQUEPorts lists all official Cloudflare WARP MASQUE UDP ports.
+var OfficialMASQUEPorts = []int{443, 500, 1701, 2408, 4443, 4500, 8095, 8443}
+
+// OfficialMASQUEH2Ports lists TCP ports observed answering MASQUE HTTP/2.
+var OfficialMASQUEH2Ports = []int{443, 4443, 8443, 8095, 1701, 500, 4500}
+
+// UsqueAppPresetDomains lists the 9 curated regional IPv6 preset domains from GeorgeXie2333/usque-app.
+var UsqueAppPresetDomains = []string{
+	"us.v6.free.orangesky.dev",
+	"de.v6.free.orangesky.dev",
+	"fi.v6.free.orangesky.dev",
+	"us.v6.plus.orangesky.dev",
+	"de.v6.plus.orangesky.dev",
+	"fi.v6.plus.orangesky.dev",
+	"us.v6.zt.orangesky.dev",
+	"de.v6.zt.orangesky.dev",
+	"fi.v6.zt.orangesky.dev",
+}
+
+// IsValidMASQUEEndpoint enforces the canonical usque-app endpoint rules:
+// On Cloudflare MASQUE blocks (162.159.197-199.x and 2606:4700:102-104::),
+// .1 / ::1 hosts serve regular HTTPS certificates on TCP and cannot do MASQUE H2;
+// H3 only answers on .1/.2 (and ::1/::2).
+func IsValidMASQUEEndpoint(addr netip.Addr, transport string) bool {
+	if addr.Is4() {
+		o := addr.As4()
+		if o[0] == 162 && o[1] == 159 && (o[2] == 197 || o[2] == 198 || o[2] == 199) {
+			if transport == "h2" {
+				return o[3] != 0 && o[3] != 1 && o[3] != 255
+			}
+			if transport == "h3" {
+				return o[3] == 1 || o[3] == 2
+			}
+		}
+		return true
+	}
+	if addr.Is6() {
+		s := addr.As16()
+		// 2606:4700:0102..0104::
+		if s[0] == 0x26 && s[1] == 0x06 && s[2] == 0x47 && s[3] == 0x00 &&
+			s[4] == 0x01 && (s[5] == 0x02 || s[5] == 0x03 || s[5] == 0x04) {
+			isHost1 := true
+			isHost2 := true
+			for i := 6; i < 15; i++ {
+				if s[i] != 0 {
+					isHost1 = false
+					isHost2 = false
+					break
+				}
+			}
+			if isHost1 && s[15] == 1 {
+				return transport == "h3"
+			}
+			if isHost2 && s[15] == 2 {
+				return true
+			}
+			if transport == "h3" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 // NewHTTPClient creates an HTTP client that routes through active WARP SOCKS5 if available,
 // otherwise falls back to bootstrapProxy or direct.
@@ -97,13 +160,15 @@ func SyncSources(ctx context.Context, st *store.Store, cfg config.ConfigData, ac
 				continue
 			}
 			payload = string(b)
+		case "preset_domains":
+			payload = resolvePresetDomains(ctx, src.URLOrContent)
 		case "builtin_cidr", "custom":
 			payload = src.URLOrContent
 		default:
 			continue
 		}
 
-		eps := ParseEndpointPool(payload, cfg.Warp.DefaultSNI, src.ID, 128)
+		eps := ParseEndpointPool(payload, cfg.Warp.DefaultSNI, src.ID, 256)
 		count := 0
 		for i := range eps {
 			if cfg.Warp.IPMode == "ipv4" && eps[i].IPVersion == 6 {
@@ -122,6 +187,26 @@ func SyncSources(ctx context.Context, st *store.Store, cfg config.ConfigData, ac
 	return totalAdded, nil
 }
 
+func resolvePresetDomains(ctx context.Context, content string) string {
+	var ips []string
+	for _, line := range strings.Split(content, "\n") {
+		host := strings.TrimSpace(line)
+		if host == "" || strings.HasPrefix(host, "#") {
+			continue
+		}
+		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, host)
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ips = append(ips, a.IP.String())
+		}
+	}
+	return strings.Join(ips, "\n")
+}
+
 // ParseEndpointPool parses JSON arrays/objects (such as ircfspace/endpoint ip.json/v2.json),
 // or plain text lines of ip, ip:port, [ipv6]:port, or CIDR blocks into MASQUE candidate entries.
 func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR int) []store.Endpoint {
@@ -129,7 +214,7 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 		defaultSNI = "consumer-masque.cloudflareclient.com"
 	}
 	if maxPerCIDR <= 0 {
-		maxPerCIDR = 64
+		maxPerCIDR = 256
 	}
 	trimmed := strings.TrimSpace(payload)
 	if trimmed == "" {
@@ -162,6 +247,9 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 	addEP := func(ipStr string, port int, transport string) {
 		addr, err := netip.ParseAddr(ipStr)
 		if err != nil {
+			return
+		}
+		if !IsValidMASQUEEndpoint(addr, transport) {
 			return
 		}
 		ver := 4
@@ -202,9 +290,8 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 			ips := sampleCIDR(prefix, maxPerCIDR)
 			for _, ip := range ips {
 				addEP(ip.String(), 443, "h2")
-				if ip.String() == "162.159.198.1" || ip.String() == "162.159.198.2" ||
-					strings.HasSuffix(ip.String(), "::1") || strings.HasSuffix(ip.String(), "::2") {
-					for _, p := range masquePorts {
+				if IsValidMASQUEEndpoint(ip, "h3") {
+					for _, p := range OfficialMASQUEPorts {
 						addEP(ip.String(), p, "h3")
 					}
 				}
@@ -215,9 +302,9 @@ func ParseEndpointPool(payload, defaultSNI string, sourceID int64, maxPerCIDR in
 		if host, portStr, err := net.SplitHostPort(tok); err == nil {
 			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 {
 				if ip := net.ParseIP(host); ip != nil {
-					// Filter WireGuard default port 2408 out of MASQUE pool unless explicitly matched
 					if p == 2408 {
 						addEP(ip.String(), 443, "h3")
+						addEP(ip.String(), 2408, "h3")
 						addEP(ip.String(), 443, "h2")
 					} else {
 						addEP(ip.String(), p, "h3")
@@ -246,7 +333,6 @@ func collectStringTokens(v any, out *[]string) {
 		}
 	case map[string]any:
 		for k, item := range x {
-			// Skip obviously unrelated keys, keep ipv4/ipv6/ip/endpoints/masque
 			lk := strings.ToLower(k)
 			if lk == "updated" || lk == "timestamp" || lk == "version" {
 				continue
@@ -268,7 +354,6 @@ func sampleCIDR(prefix netip.Prefix, max int) []netip.Addr {
 		cur := addr
 		for i := 0; i < total; i++ {
 			b := cur.As4()
-			// Skip network (.0) and broadcast (.255) on /24
 			if !(ones == 24 && (b[3] == 0 || b[3] == 255)) {
 				list = append(list, cur)
 			}
@@ -278,7 +363,6 @@ func sampleCIDR(prefix netip.Prefix, max int) []netip.Addr {
 			}
 		}
 	} else {
-		// IPv6: sample ::1, ::2 plus random host suffixes
 		base := addr.As16()
 		for _, last := range []byte{1, 2} {
 			b := base
@@ -302,7 +386,6 @@ func sampleCIDR(prefix netip.Prefix, max int) []netip.Addr {
 	if len(list) <= max {
 		return list
 	}
-	// Always keep first few (e.g. .1, .2) plus random sample
 	res := make([]netip.Addr, 0, max)
 	keepHead := 4
 	if keepHead > len(list) {

@@ -21,7 +21,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
-var Version = "v1.0.0"
+var Version = "v1.0.1"
 
 func main() {
 	cfgPath := flag.String("config", config.DefaultConfigPath, "Path to config.json")
@@ -91,9 +91,11 @@ func main() {
 
 	<-ctx.Done()
 	bus.Infof("core", "Shutting down...")
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer shutCancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	if err := httpSrv.Shutdown(shutCtx); err != nil {
+		_ = httpSrv.Close()
+	}
 	mon.Stop()
 	sb.Stop()
 	uq.StopAll()

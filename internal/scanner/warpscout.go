@@ -227,7 +227,11 @@ func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, tim
 	})
 	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return 0, err
+		// Cloudflare MASQUE H2 endpoints require mTLS client certs, so TLS 1.3
+		// "certificate required" proves the endpoint is a live MASQUE H2 server.
+		if !strings.Contains(strings.ToLower(err.Error()), "certificate required") {
+			return 0, err
+		}
 	}
 	rtt := float64(time.Since(start).Microseconds()) / 1000.0
 	return rtt, nil

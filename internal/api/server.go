@@ -436,7 +436,7 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	trans := r.URL.Query().Get("transport")
-	eps, err := s.store.ListEndpoints(status, trans, 500)
+	eps, err := s.store.ListEndpoints(status, trans, 1500)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
