@@ -180,7 +180,11 @@ func (m *Monitor) loop(ctx context.Context) {
 			return
 		case <-healthTick.C:
 			if m.usque.HasAccount() {
-				m.runHealthCycle(ctx)
+				if m.usque.PrimaryInfo() == nil {
+					_ = m.BootstrapInitialTunnel(ctx)
+				} else {
+					m.runHealthCycle(ctx)
+				}
 			}
 			m.PersistState()
 
@@ -227,7 +231,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 	var standby *store.Endpoint
 	for i := range filtered {
 		ep := filtered[i]
-		if primary == nil && (ep.Score > 0 || (ep.Port == 443 && (ep.IP == "162.159.198.2" || ep.IP == "162.159.199.2" || ep.IP == "2606:4700:103::2"))) {
+		if primary == nil && (ep.TunRTTMs > 0 || (ep.Port == 443 && ep.Transport == "h3" && (ep.IP == "162.159.198.2" || ep.IP == "162.159.198.1" || ep.IP == "2606:4700:103::2"))) {
 			cp := ep
 			primary = &cp
 			break
@@ -244,7 +248,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 			if filtered[i].ID == primary.ID {
 				continue
 			}
-			if filtered[i].Port != 443 && filtered[i].Score == 0 && tried < 2 {
+			if filtered[i].TunRTTMs <= 0 && filtered[i].Transport != "h3" && tried < 3 {
 				continue
 			}
 			tried++
@@ -254,7 +258,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 				err = nil
 				break
 			}
-			if tried >= 6 {
+			if tried >= 8 {
 				break
 			}
 		}
@@ -265,7 +269,7 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 
 	for i := range filtered {
 		ep := filtered[i]
-		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.Score > 0 || ep.Port == 443) {
+		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.TunRTTMs > 0 || (ep.Transport == "h3" && ep.Port == 443)) {
 			cp := ep
 			standby = &cp
 			break
@@ -457,7 +461,7 @@ func (m *Monitor) runHealthCycle(ctx context.Context) {
 			ep.CheckTier = "FULL"
 			_ = m.store.SaveEndpointMetrics(&ep)
 		}
-		if ep.Status == "candidate" && m.allowsEndpoint(ep, snap) && (bestCandidate == nil || ep.Score > bestCandidate.Score) {
+		if ep.Status == "candidate" && m.allowsEndpoint(ep, snap) && ep.TunRTTMs > 0 && (bestCandidate == nil || ep.Score > bestCandidate.Score) {
 			cp := ep
 			bestCandidate = &cp
 		}
@@ -613,7 +617,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		}
 	}
 
-	// Stage 2: L2 authentic MASQUE tunnel probing (and -speed bandwidth test) via warpscout
+	// Stage 2: L2 authentic MASQUE tunnel probing via warpscout (-P fast tunnel verification)
 	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil && ctx.Err() == nil {
 		protos := []string{"masque", "masque-h2"}
 		if snap.Warp.TransportPref == "h3" {
@@ -628,7 +632,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 			}
 			stageName := "l2_" + proto
 			updateProgress(stageName, 0, 0, "")
-			_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, withSpeed, "",
+			_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, false, "",
 				func(phase string, done, total int) {
 					updateProgress(stageName+"_"+phase, done, total, "")
 				},
@@ -640,7 +644,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 				},
 			)
 			if m.hasIPv6 && (snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto") {
-				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, withSpeed, "",
+				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, false, "",
 					func(phase string, done, total int) {
 						updateProgress(stageName+"_v6_"+phase, done, total, "")
 					},
@@ -655,22 +659,59 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		}
 	}
 
-	// Stage 3: Ensure active primary has fresh bandwidth measurement and evaluate merit switch
+	// Stage 3: Real bandwidth measurement on active primary + Top-3 verified tunnels via usque, then merit switch
 	if ctx.Err() == nil && m.usque.HasAccount() {
-		updateProgress("l3_speed_verify", 0, 1, "")
 		if m.usque.PrimaryInfo() == nil {
 			_ = m.BootstrapInitialTunnel(ctx)
 		} else if withSpeed {
+			updateProgress("l3_speed_verify", 0, 4, "active")
 			_, _ = m.MeasureActiveSpeed(ctx)
 		}
-		updateProgress("l3_speed_verify", 1, 1, "")
 
-		// Check if top candidate beats active primary cleanly
+		if withSpeed {
+			if eps, err2 := m.store.ListEndpoints("candidate", "all", 40); err2 == nil {
+				tested := 0
+				for _, cand := range eps {
+					if tested >= 3 || ctx.Err() != nil {
+						break
+					}
+					if !m.allowsEndpoint(cand, snap) || cand.TunRTTMs <= 0 {
+						continue
+					}
+					tested++
+					updateProgress("l3_speed_verify", tested, 4, fmt.Sprintf("%s:%d", cand.IP, cand.Port))
+					// Start temporary staging slot 3 to benchmark real usque download speed
+					if info, sErr := m.usque.StartSlot(ctx, 3, cand, "staging"); sErr == nil {
+						socksAddr := fmt.Sprintf("127.0.0.1:%d", info.Port)
+						if rtt, colo, _, loc, pErr := ProbeThroughSocks(ctx, socksAddr, snap.Scanner.E2ETestURL); pErr == nil {
+							cand.TunRTTMs = math.Round(rtt*100) / 100
+							if colo != "" {
+								cand.Colo = colo
+							}
+							if loc != "" {
+								cand.SeenAs = loc
+							}
+							if mbps, spErr := MeasureSpeedThroughSocks(ctx, socksAddr, snap.Scanner.SpeedTestURL); spErr == nil {
+								cand.SpeedMbps = math.Round(mbps*100) / 100
+							}
+							cand.Score = ComputeScore(cand, snap.Scanner, snap.Warp)
+							cand.LastCheckedAt = time.Now().Unix()
+							_ = m.store.SaveEndpointMetrics(&cand)
+							m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": cand})
+						}
+						m.usque.StopSlot(3)
+					}
+				}
+			}
+		}
+		updateProgress("l3_speed_verify", 4, 4, "")
+
+		// Check if top verified candidate beats active primary cleanly
 		if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
 			if cur, err := m.store.GetEndpoint(p.Endpoint.ID); err == nil {
 				if eps, err2 := m.store.ListEndpoints("candidate", "all", 20); err2 == nil {
 					for _, cand := range eps {
-						if !m.allowsEndpoint(cand, snap) || cand.Score <= 0 {
+						if !m.allowsEndpoint(cand, snap) || cand.TunRTTMs <= 0 || cand.Score <= 0 {
 							continue
 						}
 						m.mu.Lock()

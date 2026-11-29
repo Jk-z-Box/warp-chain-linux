@@ -15,13 +15,16 @@ func ComputeScore(ep store.Endpoint, cfg config.ScannerConfig, warpCfg config.Wa
 	if ep.Status == "banned" {
 		return -9999
 	}
+	// Unverified L1-only pre-screen endpoints (tun_rtt_ms == 0) get a bounded
+	// pre-screen score (1..12) so they never outrank verified MASQUE tunnels (20..150).
+	if ep.TunRTTMs <= 0 {
+		if ep.RTTMs <= 0 {
+			return 0
+		}
+		pre := math.Max(1.0, 12.0*(1.0-ep.RTTMs/600.0))
+		return math.Round(pre*100) / 100
+	}
 	rtt := ep.TunRTTMs
-	if rtt <= 0 {
-		rtt = ep.RTTMs
-	}
-	if rtt <= 0 {
-		return 0
-	}
 
 	// Bandwidth contribution (0..60 points, capped at 150 Mbps)
 	bw := ep.SpeedMbps
