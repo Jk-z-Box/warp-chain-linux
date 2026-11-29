@@ -1,0 +1,686 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		return nil, fmt.Errorf("mkdir db dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.seedDefaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+func (s *Store) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS endpoint_sources (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			type TEXT NOT NULL,
+			url_or_content TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			last_sync_at INTEGER NOT NULL DEFAULT 0,
+			last_count INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(name, type)
+		);`,
+		`CREATE TABLE IF NOT EXISTS endpoints (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ip TEXT NOT NULL,
+			port INTEGER NOT NULL,
+			ip_version INTEGER NOT NULL DEFAULT 4,
+			transport TEXT NOT NULL DEFAULT 'h3',
+			sni TEXT NOT NULL DEFAULT 'consumer-masque.cloudflareclient.com',
+			colo TEXT NOT NULL DEFAULT '',
+			country TEXT NOT NULL DEFAULT '',
+			seen_as TEXT NOT NULL DEFAULT '',
+			rtt_ms REAL NOT NULL DEFAULT 0,
+			tun_rtt_ms REAL NOT NULL DEFAULT 0,
+			loss_pct REAL NOT NULL DEFAULT 0,
+			jitter_ms REAL NOT NULL DEFAULT 0,
+			speed_mbps REAL NOT NULL DEFAULT 0,
+			e2e_rtt_ms REAL NOT NULL DEFAULT 0,
+			score REAL NOT NULL DEFAULT 0,
+			check_tier TEXT NOT NULL DEFAULT 'FULL',
+			status TEXT NOT NULL DEFAULT 'candidate',
+			pinned INTEGER NOT NULL DEFAULT 0,
+			fail_count INTEGER NOT NULL DEFAULT 0,
+			success_streak INTEGER NOT NULL DEFAULT 0,
+			cooldown_until INTEGER NOT NULL DEFAULT 0,
+			last_checked_at INTEGER NOT NULL DEFAULT 0,
+			source_id INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(ip, port, transport, sni)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_endpoints_status_score ON endpoints(status, score DESC);`,
+		`CREATE TABLE IF NOT EXISTS endpoint_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			endpoint_id INTEGER NOT NULL,
+			rtt_ms REAL NOT NULL DEFAULT 0,
+			loss_pct REAL NOT NULL DEFAULT 0,
+			speed_mbps REAL NOT NULL DEFAULT 0,
+			score REAL NOT NULL DEFAULT 0,
+			recorded_at INTEGER NOT NULL,
+			FOREIGN KEY(endpoint_id) REFERENCES endpoints(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_endpoint_history_ep_time ON endpoint_history(endpoint_id, recorded_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS outbounds (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			tag TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			detour_warp INTEGER NOT NULL DEFAULT 1,
+			config_json TEXT NOT NULL DEFAULT '{}',
+			raw_uri TEXT NOT NULL DEFAULT '',
+			last_rtt_ms REAL NOT NULL DEFAULT 0,
+			last_exit_ip TEXT NOT NULL DEFAULT '',
+			last_exit_country TEXT NOT NULL DEFAULT '',
+			last_tested_at INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			sub_group TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS outbound_groups (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			tag TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			type TEXT NOT NULL DEFAULT 'selector',
+			member_tags_json TEXT NOT NULL DEFAULT '[]',
+			default_tag TEXT NOT NULL DEFAULT '',
+			test_url TEXT NOT NULL DEFAULT 'https://www.gstatic.com/generate_204',
+			interval_sec INTEGER NOT NULL DEFAULT 300,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS inbounds (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			tag TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			listen TEXT NOT NULL DEFAULT '0.0.0.0',
+			port INTEGER NOT NULL,
+			external_host TEXT NOT NULL DEFAULT '',
+			external_port INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			target_outbound_tag TEXT NOT NULL DEFAULT 'warp-transport',
+			config_json TEXT NOT NULL DEFAULT '{}',
+			users_json TEXT NOT NULL DEFAULT '[]',
+			traffic_up INTEGER NOT NULL DEFAULT 0,
+			traffic_down INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS switch_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			from_endpoint TEXT NOT NULL DEFAULT '',
+			to_endpoint TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate sqlite: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) seedDefaults() error {
+	now := NowUnix()
+	sources := []EndpointSource{
+		{
+			Name:         "MASQUE Builtin IPv4 Pool",
+			Type:         "builtin_cidr",
+			URLOrContent: "162.159.198.0/24\n162.159.199.0/24",
+			Enabled:      true,
+		},
+		{
+			Name:         "MASQUE Builtin IPv6 Pool",
+			Type:         "builtin_cidr",
+			URLOrContent: "2606:4700:103::1\n2606:4700:103::2\n2606:4700:104::1\n2606:4700:104::2",
+			Enabled:      true,
+		},
+		{
+			Name:         "GitHub ircfspace/endpoint (ip.json)",
+			Type:         "github_url",
+			URLOrContent: "https://raw.githubusercontent.com/ircfspace/endpoint/main/ip.json",
+			Enabled:      true,
+		},
+		{
+			Name:         "GitHub ircfspace/endpoint (v2.json)",
+			Type:         "github_url",
+			URLOrContent: "https://raw.githubusercontent.com/ircfspace/endpoint/main/v2.json",
+			Enabled:      true,
+		},
+	}
+	for _, src := range sources {
+		if _, err := s.db.Exec(
+			`INSERT OR IGNORE INTO endpoint_sources(name, type, url_or_content, enabled, created_at) VALUES(?, ?, ?, ?, ?)`,
+			src.Name, src.Type, src.URLOrContent, boolToInt(src.Enabled), now,
+		); err != nil {
+			return err
+		}
+	}
+
+	// Ensure built-in direct WARP pseudo-outbound exists as a selectable target
+	if _, err := s.db.Exec(
+		`INSERT OR IGNORE INTO outbounds(tag, name, protocol, enabled, detour_warp, config_json, created_at) VALUES('warp-direct', 'WARP 直出 (无二跳)', 'warp_direct', 1, 0, '{}', ?)`,
+		now,
+	); err != nil {
+		return err
+	}
+
+	// Seed initial MASQUE seed endpoints so cold start works immediately before first full scan
+	seeds := []struct {
+		ip        string
+		port      int
+		ipVer     int
+		transport string
+	}{
+		{"162.159.198.1", 443, 4, "h3"},
+		{"162.159.198.2", 443, 4, "h3"},
+		{"162.159.198.1", 8443, 4, "h3"},
+		{"162.159.198.2", 4443, 4, "h3"},
+		{"162.159.198.1", 443, 4, "h2"},
+		{"162.159.198.2", 443, 4, "h2"},
+		{"162.159.199.1", 443, 4, "h2"},
+		{"162.159.199.2", 443, 4, "h2"},
+		{"2606:4700:103::1", 443, 6, "h3"},
+		{"2606:4700:103::2", 443, 6, "h3"},
+		{"2606:4700:103::1", 443, 6, "h2"},
+		{"2606:4700:104::1", 443, 6, "h2"},
+	}
+	for _, sd := range seeds {
+		if _, err := s.db.Exec(
+			`INSERT OR IGNORE INTO endpoints(ip, port, ip_version, transport, sni, status, check_tier, source_id) VALUES(?, ?, ?, ?, 'consumer-masque.cloudflareclient.com', 'candidate', 'FULL', 1)`,
+			sd.ip, sd.port, sd.ipVer, sd.transport,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// --- Endpoint Sources ---
+
+func (s *Store) ListSources() ([]EndpointSource, error) {
+	rows, err := s.db.Query(`SELECT id, name, type, url_or_content, enabled, last_sync_at, last_count, last_error, created_at FROM endpoint_sources ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EndpointSource
+	for rows.Next() {
+		var item EndpointSource
+		var en int
+		if err := rows.Scan(&item.ID, &item.Name, &item.Type, &item.URLOrContent, &en, &item.LastSyncAt, &item.LastCount, &item.LastError, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		item.Enabled = en == 1
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateSource(src *EndpointSource) error {
+	if src.CreatedAt == 0 {
+		src.CreatedAt = NowUnix()
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO endpoint_sources(name, type, url_or_content, enabled, created_at) VALUES(?, ?, ?, ?, ?)`,
+		src.Name, src.Type, src.URLOrContent, boolToInt(src.Enabled), src.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	src.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *Store) UpdateSourceSync(id int64, count int, errMsg string) error {
+	_, err := s.db.Exec(
+		`UPDATE endpoint_sources SET last_sync_at=?, last_count=?, last_error=? WHERE id=?`,
+		NowUnix(), count, errMsg, id,
+	)
+	return err
+}
+
+func (s *Store) ToggleSource(id int64, enabled bool) error {
+	_, err := s.db.Exec(`UPDATE endpoint_sources SET enabled=? WHERE id=?`, boolToInt(enabled), id)
+	return err
+}
+
+func (s *Store) DeleteSource(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM endpoint_sources WHERE id=?`, id)
+	return err
+}
+
+// --- Endpoints ---
+
+func (s *Store) UpsertEndpoint(ep *Endpoint) error {
+	if ep.SNI == "" {
+		ep.SNI = "consumer-masque.cloudflareclient.com"
+	}
+	if ep.CheckTier == "" {
+		ep.CheckTier = "FULL"
+	}
+	if ep.Status == "" {
+		ep.Status = "candidate"
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO endpoints(ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(ip, port, transport, sni) DO UPDATE SET
+			colo = CASE WHEN excluded.colo != '' THEN excluded.colo ELSE endpoints.colo END,
+			country = CASE WHEN excluded.country != '' THEN excluded.country ELSE endpoints.country END,
+			seen_as = CASE WHEN excluded.seen_as != '' THEN excluded.seen_as ELSE endpoints.seen_as END,
+			rtt_ms = CASE WHEN excluded.rtt_ms > 0 THEN excluded.rtt_ms ELSE endpoints.rtt_ms END,
+			tun_rtt_ms = CASE WHEN excluded.tun_rtt_ms > 0 THEN excluded.tun_rtt_ms ELSE endpoints.tun_rtt_ms END,
+			loss_pct = excluded.loss_pct,
+			jitter_ms = excluded.jitter_ms,
+			speed_mbps = CASE WHEN excluded.speed_mbps > 0 THEN excluded.speed_mbps ELSE endpoints.speed_mbps END,
+			e2e_rtt_ms = CASE WHEN excluded.e2e_rtt_ms > 0 THEN excluded.e2e_rtt_ms ELSE endpoints.e2e_rtt_ms END,
+			score = CASE WHEN excluded.score != 0 THEN excluded.score ELSE endpoints.score END,
+			last_checked_at = CASE WHEN excluded.last_checked_at > 0 THEN excluded.last_checked_at ELSE endpoints.last_checked_at END
+	`,
+		ep.IP, ep.Port, ep.IPVersion, ep.Transport, ep.SNI, ep.Colo, ep.Country, ep.SeenAs,
+		ep.RTTMs, ep.TunRTTMs, ep.LossPct, ep.JitterMs, ep.SpeedMbps, ep.E2ERTTMs, ep.Score,
+		ep.CheckTier, ep.Status, boolToInt(ep.Pinned), ep.FailCount, ep.SuccessStreak,
+		ep.CooldownUntil, ep.LastCheckedAt, ep.SourceID,
+	)
+	if err != nil {
+		return err
+	}
+	row := s.db.QueryRow(`SELECT id FROM endpoints WHERE ip=? AND port=? AND transport=? AND sni=?`, ep.IP, ep.Port, ep.Transport, ep.SNI)
+	return row.Scan(&ep.ID)
+}
+
+func (s *Store) SaveEndpointMetrics(ep *Endpoint) error {
+	_, err := s.db.Exec(`
+		UPDATE endpoints SET
+			colo=?, country=?, seen_as=?, rtt_ms=?, tun_rtt_ms=?, loss_pct=?, jitter_ms=?,
+			speed_mbps=?, e2e_rtt_ms=?, score=?, check_tier=?, status=?, pinned=?,
+			fail_count=?, success_streak=?, cooldown_until=?, last_checked_at=?
+		WHERE id=?
+	`,
+		ep.Colo, ep.Country, ep.SeenAs, ep.RTTMs, ep.TunRTTMs, ep.LossPct, ep.JitterMs,
+		ep.SpeedMbps, ep.E2ERTTMs, ep.Score, ep.CheckTier, ep.Status, boolToInt(ep.Pinned),
+		ep.FailCount, ep.SuccessStreak, ep.CooldownUntil, ep.LastCheckedAt, ep.ID,
+	)
+	return err
+}
+
+func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) ([]Endpoint, error) {
+	query := `SELECT id, ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id FROM endpoints WHERE 1=1`
+	var args []any
+	if statusFilter != "" && statusFilter != "all" {
+		query += ` AND status=?`
+		args = append(args, statusFilter)
+	}
+	if transportFilter != "" && transportFilter != "all" {
+		query += ` AND transport=?`
+		args = append(args, transportFilter)
+	}
+	query += ` ORDER BY pinned DESC, CASE status WHEN 'active' THEN 0 WHEN 'standby' THEN 1 WHEN 'candidate' THEN 2 WHEN 'cooldown' THEN 3 ELSE 4 END ASC, score DESC, tun_rtt_ms ASC, id ASC`
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Endpoint
+	for rows.Next() {
+		var ep Endpoint
+		var pinned int
+		if err := rows.Scan(
+			&ep.ID, &ep.IP, &ep.Port, &ep.IPVersion, &ep.Transport, &ep.SNI, &ep.Colo, &ep.Country, &ep.SeenAs,
+			&ep.RTTMs, &ep.TunRTTMs, &ep.LossPct, &ep.JitterMs, &ep.SpeedMbps, &ep.E2ERTTMs, &ep.Score,
+			&ep.CheckTier, &ep.Status, &pinned, &ep.FailCount, &ep.SuccessStreak, &ep.CooldownUntil,
+			&ep.LastCheckedAt, &ep.SourceID,
+		); err != nil {
+			return nil, err
+		}
+		ep.Pinned = pinned == 1
+		out = append(out, ep)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetEndpoint(id int64) (*Endpoint, error) {
+	row := s.db.QueryRow(`SELECT id, ip, port, ip_version, transport, sni, colo, country, seen_as, rtt_ms, tun_rtt_ms, loss_pct, jitter_ms, speed_mbps, e2e_rtt_ms, score, check_tier, status, pinned, fail_count, success_streak, cooldown_until, last_checked_at, source_id FROM endpoints WHERE id=?`, id)
+	var ep Endpoint
+	var pinned int
+	if err := row.Scan(
+		&ep.ID, &ep.IP, &ep.Port, &ep.IPVersion, &ep.Transport, &ep.SNI, &ep.Colo, &ep.Country, &ep.SeenAs,
+		&ep.RTTMs, &ep.TunRTTMs, &ep.LossPct, &ep.JitterMs, &ep.SpeedMbps, &ep.E2ERTTMs, &ep.Score,
+		&ep.CheckTier, &ep.Status, &pinned, &ep.FailCount, &ep.SuccessStreak, &ep.CooldownUntil,
+		&ep.LastCheckedAt, &ep.SourceID,
+	); err != nil {
+		return nil, err
+	}
+	ep.Pinned = pinned == 1
+	return &ep, nil
+}
+
+func (s *Store) DeleteEndpoint(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM endpoints WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) SetEndpointStatus(id int64, status string, pinned *bool) error {
+	if pinned != nil {
+		_, err := s.db.Exec(`UPDATE endpoints SET status=?, pinned=? WHERE id=?`, status, boolToInt(*pinned), id)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE endpoints SET status=? WHERE id=?`, status, id)
+	return err
+}
+
+func (s *Store) RecordEndpointHistory(epID int64, rtt, loss, speed, score float64) error {
+	now := NowUnix()
+	if _, err := s.db.Exec(
+		`INSERT INTO endpoint_history(endpoint_id, rtt_ms, loss_pct, speed_mbps, score, recorded_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		epID, rtt, loss, speed, score, now,
+	); err != nil {
+		return err
+	}
+	// Prune records older than 48h
+	cutoff := now - 48*3600
+	_, _ = s.db.Exec(`DELETE FROM endpoint_history WHERE recorded_at < ?`, cutoff)
+	return nil
+}
+
+func (s *Store) ListEndpointHistory(epID int64, limit int) ([]EndpointHistory, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(
+		`SELECT id, endpoint_id, rtt_ms, loss_pct, speed_mbps, score, recorded_at FROM endpoint_history WHERE endpoint_id=? ORDER BY recorded_at DESC LIMIT ?`,
+		epID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EndpointHistory
+	for rows.Next() {
+		var h EndpointHistory
+		if err := rows.Scan(&h.ID, &h.EndpointID, &h.RTTMs, &h.LossPct, &h.SpeedMbps, &h.Score, &h.RecordedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// --- Outbounds ---
+
+func (s *Store) ListOutbounds() ([]Outbound, error) {
+	rows, err := s.db.Query(`SELECT id, tag, name, protocol, enabled, detour_warp, config_json, raw_uri, last_rtt_ms, last_exit_ip, last_exit_country, last_tested_at, last_error, sub_group, created_at FROM outbounds ORDER BY CASE WHEN tag='warp-direct' THEN 0 ELSE 1 END, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Outbound
+	for rows.Next() {
+		var o Outbound
+		var en, dw int
+		if err := rows.Scan(&o.ID, &o.Tag, &o.Name, &o.Protocol, &en, &dw, &o.ConfigJSON, &o.RawURI, &o.LastRTTMs, &o.LastExitIP, &o.LastExitCountry, &o.LastTestedAt, &o.LastError, &o.SubGroup, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		o.Enabled = en == 1
+		o.DetourWarp = dw == 1
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetOutbound(id int64) (*Outbound, error) {
+	row := s.db.QueryRow(`SELECT id, tag, name, protocol, enabled, detour_warp, config_json, raw_uri, last_rtt_ms, last_exit_ip, last_exit_country, last_tested_at, last_error, sub_group, created_at FROM outbounds WHERE id=?`, id)
+	var o Outbound
+	var en, dw int
+	if err := row.Scan(&o.ID, &o.Tag, &o.Name, &o.Protocol, &en, &dw, &o.ConfigJSON, &o.RawURI, &o.LastRTTMs, &o.LastExitIP, &o.LastExitCountry, &o.LastTestedAt, &o.LastError, &o.SubGroup, &o.CreatedAt); err != nil {
+		return nil, err
+	}
+	o.Enabled = en == 1
+	o.DetourWarp = dw == 1
+	return &o, nil
+}
+
+func (s *Store) CreateOutbound(o *Outbound) error {
+	if o.CreatedAt == 0 {
+		o.CreatedAt = NowUnix()
+	}
+	if o.ConfigJSON == "" {
+		o.ConfigJSON = "{}"
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO outbounds(tag, name, protocol, enabled, detour_warp, config_json, raw_uri, sub_group, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.Tag, o.Name, o.Protocol, boolToInt(o.Enabled), boolToInt(o.DetourWarp), o.ConfigJSON, o.RawURI, o.SubGroup, o.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	o.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *Store) UpdateOutbound(o *Outbound) error {
+	_, err := s.db.Exec(
+		`UPDATE outbounds SET tag=?, name=?, protocol=?, enabled=?, detour_warp=?, config_json=?, raw_uri=?, sub_group=? WHERE id=?`,
+		o.Tag, o.Name, o.Protocol, boolToInt(o.Enabled), boolToInt(o.DetourWarp), o.ConfigJSON, o.RawURI, o.SubGroup, o.ID,
+	)
+	return err
+}
+
+func (s *Store) UpdateOutboundTestResult(id int64, rtt float64, exitIP, country, errMsg string) error {
+	_, err := s.db.Exec(
+		`UPDATE outbounds SET last_rtt_ms=?, last_exit_ip=?, last_exit_country=?, last_tested_at=?, last_error=? WHERE id=?`,
+		rtt, exitIP, country, NowUnix(), errMsg, id,
+	)
+	return err
+}
+
+func (s *Store) DeleteOutbound(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM outbounds WHERE id=? AND tag != 'warp-direct'`, id)
+	return err
+}
+
+// --- Outbound Groups ---
+
+func (s *Store) ListOutboundGroups() ([]OutboundGroup, error) {
+	rows, err := s.db.Query(`SELECT id, tag, name, type, member_tags_json, default_tag, test_url, interval_sec, created_at FROM outbound_groups ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboundGroup
+	for rows.Next() {
+		var g OutboundGroup
+		if err := rows.Scan(&g.ID, &g.Tag, &g.Name, &g.Type, &g.MemberTagsJSON, &g.DefaultTag, &g.TestURL, &g.IntervalSec, &g.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateOutboundGroup(g *OutboundGroup) error {
+	if g.CreatedAt == 0 {
+		g.CreatedAt = NowUnix()
+	}
+	if g.MemberTagsJSON == "" {
+		g.MemberTagsJSON = "[]"
+	}
+	if g.TestURL == "" {
+		g.TestURL = "https://www.gstatic.com/generate_204"
+	}
+	if g.IntervalSec <= 0 {
+		g.IntervalSec = 300
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO outbound_groups(tag, name, type, member_tags_json, default_tag, test_url, interval_sec, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		g.Tag, g.Name, g.Type, g.MemberTagsJSON, g.DefaultTag, g.TestURL, g.IntervalSec, g.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	g.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *Store) UpdateOutboundGroup(g *OutboundGroup) error {
+	_, err := s.db.Exec(
+		`UPDATE outbound_groups SET tag=?, name=?, type=?, member_tags_json=?, default_tag=?, test_url=?, interval_sec=? WHERE id=?`,
+		g.Tag, g.Name, g.Type, g.MemberTagsJSON, g.DefaultTag, g.TestURL, g.IntervalSec, g.ID,
+	)
+	return err
+}
+
+func (s *Store) DeleteOutboundGroup(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM outbound_groups WHERE id=?`, id)
+	return err
+}
+
+// --- Inbounds ---
+
+func (s *Store) ListInbounds() ([]Inbound, error) {
+	rows, err := s.db.Query(`SELECT id, tag, name, protocol, listen, port, external_host, external_port, enabled, target_outbound_tag, config_json, users_json, traffic_up, traffic_down, created_at FROM inbounds ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Inbound
+	for rows.Next() {
+		var in Inbound
+		var en int
+		if err := rows.Scan(&in.ID, &in.Tag, &in.Name, &in.Protocol, &in.Listen, &in.Port, &in.ExternalHost, &in.ExternalPort, &en, &in.TargetOutboundTag, &in.ConfigJSON, &in.UsersJSON, &in.TrafficUp, &in.TrafficDown, &in.CreatedAt); err != nil {
+			return nil, err
+		}
+		in.Enabled = en == 1
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetInbound(id int64) (*Inbound, error) {
+	row := s.db.QueryRow(`SELECT id, tag, name, protocol, listen, port, external_host, external_port, enabled, target_outbound_tag, config_json, users_json, traffic_up, traffic_down, created_at FROM inbounds WHERE id=?`, id)
+	var in Inbound
+	var en int
+	if err := row.Scan(&in.ID, &in.Tag, &in.Name, &in.Protocol, &in.Listen, &in.Port, &in.ExternalHost, &in.ExternalPort, &en, &in.TargetOutboundTag, &in.ConfigJSON, &in.UsersJSON, &in.TrafficUp, &in.TrafficDown, &in.CreatedAt); err != nil {
+		return nil, err
+	}
+	in.Enabled = en == 1
+	return &in, nil
+}
+
+func (s *Store) CreateInbound(in *Inbound) error {
+	if in.CreatedAt == 0 {
+		in.CreatedAt = NowUnix()
+	}
+	if in.Listen == "" {
+		in.Listen = "0.0.0.0"
+	}
+	if in.ConfigJSON == "" {
+		in.ConfigJSON = "{}"
+	}
+	if in.UsersJSON == "" {
+		in.UsersJSON = "[]"
+	}
+	if in.TargetOutboundTag == "" {
+		in.TargetOutboundTag = "warp-transport"
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO inbounds(tag, name, protocol, listen, port, external_host, external_port, enabled, target_outbound_tag, config_json, users_json, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.Tag, in.Name, in.Protocol, in.Listen, in.Port, in.ExternalHost, in.ExternalPort, boolToInt(in.Enabled), in.TargetOutboundTag, in.ConfigJSON, in.UsersJSON, in.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	in.ID, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *Store) UpdateInbound(in *Inbound) error {
+	_, err := s.db.Exec(
+		`UPDATE inbounds SET tag=?, name=?, protocol=?, listen=?, port=?, external_host=?, external_port=?, enabled=?, target_outbound_tag=?, config_json=?, users_json=? WHERE id=?`,
+		in.Tag, in.Name, in.Protocol, in.Listen, in.Port, in.ExternalHost, in.ExternalPort, boolToInt(in.Enabled), in.TargetOutboundTag, in.ConfigJSON, in.UsersJSON, in.ID,
+	)
+	return err
+}
+
+func (s *Store) DeleteInbound(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM inbounds WHERE id=?`, id)
+	return err
+}
+
+// --- Switch Events ---
+
+func (s *Store) RecordSwitchEvent(fromEP, toEP, reason string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO switch_events(from_endpoint, to_endpoint, reason, created_at) VALUES(?, ?, ?, ?)`,
+		fromEP, toEP, reason, NowUnix(),
+	)
+	return err
+}
+
+func (s *Store) ListSwitchEvents(limit int) ([]SwitchEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT id, from_endpoint, to_endpoint, reason, created_at FROM switch_events ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SwitchEvent
+	for rows.Next() {
+		var ev SwitchEvent
+		if err := rows.Scan(&ev.ID, &ev.FromEndpoint, &ev.ToEndpoint, &ev.Reason, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}

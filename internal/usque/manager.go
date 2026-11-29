@@ -1,0 +1,595 @@
+package usque
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+)
+
+// AccountConfig matches Diniboy1123/usque/config/config.go JSON structure.
+type AccountConfig struct {
+	PrivateKey     string `json:"private_key"`
+	EndpointV4     string `json:"endpoint_v4"`
+	EndpointV6     string `json:"endpoint_v6"`
+	EndpointH2V4   string `json:"endpoint_h2_v4"`
+	EndpointH2V6   string `json:"endpoint_h2_v6"`
+	EndpointPubKey string `json:"endpoint_pub_key"`
+	ID             string `json:"id"`
+	AccessToken    string `json:"access_token"`
+	IPv4           string `json:"ipv4"`
+	IPv6           string `json:"ipv6"`
+}
+
+type SlotState string
+
+const (
+	SlotStopped   SlotState = "stopped"
+	SlotStarting  SlotState = "starting"
+	SlotReady     SlotState = "ready"
+	SlotDraining  SlotState = "draining"
+	SlotUnhealthy SlotState = "unhealthy"
+)
+
+type SlotInfo struct {
+	Index      int             `json:"index"` // 1..3
+	Tag        string          `json:"tag"`   // warp-slot-1..3
+	Port       int             `json:"port"`  // 10801..10803
+	State      SlotState       `json:"state"`
+	Role       string          `json:"role"` // primary | standby | idle
+	Endpoint   *store.Endpoint `json:"endpoint,omitempty"`
+	PID        int             `json:"pid"`
+	StartedAt  int64           `json:"started_at"`
+	LastError  string          `json:"last_error"`
+	ConfigPath string          `json:"-"`
+}
+
+type managedSlot struct {
+	info   SlotInfo
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type Manager struct {
+	mu      sync.Mutex
+	cfg     *config.AppConfig
+	bus     *logbus.Bus
+	slots   map[int]*managedSlot
+	primary int // 1..3, 0 if none
+	standby int // 1..3, 0 if none
+}
+
+func NewManager(cfg *config.AppConfig, bus *logbus.Bus) *Manager {
+	snap := cfg.Snapshot()
+	base := snap.Warp.BaseSlotPort
+	if base <= 0 {
+		base = 10801
+	}
+	slots := make(map[int]*managedSlot, 3)
+	for i := 1; i <= 3; i++ {
+		slots[i] = &managedSlot{
+			info: SlotInfo{
+				Index:      i,
+				Tag:        fmt.Sprintf("warp-slot-%d", i),
+				Port:       base + i - 1,
+				State:      SlotStopped,
+				Role:       "idle",
+				ConfigPath: filepath.Join(snap.Paths.DataDir, "runtime", fmt.Sprintf("usque-slot-%d.json", i)),
+			},
+		}
+	}
+	return &Manager{
+		cfg:   cfg,
+		bus:   bus,
+		slots: slots,
+	}
+}
+
+func (m *Manager) HasAccount() bool {
+	snap := m.cfg.Snapshot()
+	acc, err := m.LoadAccount()
+	if err != nil {
+		return false
+	}
+	return acc.PrivateKey != "" && acc.EndpointPubKey != "" && acc.ID != "" && snap.Paths.UsqueAccount != ""
+}
+
+func (m *Manager) LoadAccount() (*AccountConfig, error) {
+	snap := m.cfg.Snapshot()
+	data, err := os.ReadFile(snap.Paths.UsqueAccount)
+	if err != nil {
+		return nil, err
+	}
+	var acc AccountConfig
+	if err := json.Unmarshal(data, &acc); err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+func (m *Manager) SaveAccount(acc *AccountConfig) error {
+	snap := m.cfg.Snapshot()
+	if err := os.MkdirAll(filepath.Dir(snap.Paths.UsqueAccount), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(acc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(snap.Paths.UsqueAccount, data, 0600)
+}
+
+// Register enrolls a new Cloudflare WARP MASQUE device account using Diniboy1123/usque.
+func (m *Manager) Register(ctx context.Context, jwt, deviceName string) (*AccountConfig, error) {
+	snap := m.cfg.Snapshot()
+	if err := os.MkdirAll(filepath.Dir(snap.Paths.UsqueAccount), 0755); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(snap.Paths.UsqueBin); err != nil {
+		return nil, fmt.Errorf("usque binary not found at %s: %w", snap.Paths.UsqueBin, err)
+	}
+
+	args := []string{"-c", snap.Paths.UsqueAccount, "register", "-a"}
+	if jwt != "" {
+		args = append(args, "--jwt", jwt)
+	}
+	if deviceName != "" {
+		args = append(args, "-n", deviceName)
+	}
+
+	cmd := exec.CommandContext(ctx, snap.Paths.UsqueBin, args...)
+	env := os.Environ()
+	if snap.Network.BootstrapProxy != "" {
+		env = append(env,
+			"HTTP_PROXY="+snap.Network.BootstrapProxy,
+			"HTTPS_PROXY="+snap.Network.BootstrapProxy,
+		)
+	}
+	cmd.Env = env
+
+	m.bus.Infof("usque", "Running WARP MASQUE registration: %s", snap.Paths.UsqueAccount)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		m.bus.Errorf("usque", "WARP register failed: %v (%s)", err, string(out))
+		return nil, fmt.Errorf("usque register failed: %w: %s", err, string(out))
+	}
+	m.bus.Infof("usque", "WARP registration succeeded")
+	return m.LoadAccount()
+}
+
+func (m *Manager) Slots() []SlotInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SlotInfo, 0, 3)
+	for i := 1; i <= 3; i++ {
+		s := m.slots[i].info
+		if s.Endpoint != nil {
+			epCopy := *s.Endpoint
+			s.Endpoint = &epCopy
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (m *Manager) PrimaryInfo() *SlotInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.primary == 0 {
+		return nil
+	}
+	s := m.slots[m.primary].info
+	if s.Endpoint != nil {
+		epCopy := *s.Endpoint
+		s.Endpoint = &epCopy
+	}
+	return &s
+}
+
+func (m *Manager) ActiveSOCKSAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.primary != 0 {
+		sl := m.slots[m.primary]
+		if sl.info.State == SlotReady {
+			return fmt.Sprintf("127.0.0.1:%d", sl.info.Port)
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if m.slots[i].info.State == SlotReady {
+			return fmt.Sprintf("127.0.0.1:%d", m.slots[i].info.Port)
+		}
+	}
+	return ""
+}
+
+func (m *Manager) pickFreeSlotLocked() int {
+	for i := 1; i <= 3; i++ {
+		if i != m.primary && i != m.standby && m.slots[i].info.State == SlotStopped {
+			return i
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if i != m.primary && i != m.standby {
+			return i
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		if i != m.primary {
+			return i
+		}
+	}
+	return 1
+}
+
+// StartSlot writes a slot-specific config and launches usque socks on 127.0.0.1:<slotPort>.
+func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint, role string) (*SlotInfo, error) {
+	acc, err := m.LoadAccount()
+	if err != nil {
+		return nil, fmt.Errorf("load usque account: %w", err)
+	}
+	snap := m.cfg.Snapshot()
+
+	m.mu.Lock()
+	sl, ok := m.slots[slotIdx]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("invalid slot %d", slotIdx)
+	}
+	m.stopSlotLocked(slotIdx)
+
+	slotAcc := *acc
+	if ep.Transport == "h2" {
+		if ep.IPVersion == 6 {
+			slotAcc.EndpointH2V6 = ep.IP
+		} else {
+			slotAcc.EndpointH2V4 = ep.IP
+		}
+	} else {
+		if ep.IPVersion == 6 {
+			slotAcc.EndpointV6 = ep.IP
+		} else {
+			slotAcc.EndpointV4 = ep.IP
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(sl.info.ConfigPath), 0755); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	cfgBytes, err := json.MarshalIndent(slotAcc, "", "  ")
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	if err := os.WriteFile(sl.info.ConfigPath, cfgBytes, 0600); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+
+	sni := ep.SNI
+	if sni == "" {
+		sni = snap.Warp.DefaultSNI
+	}
+	port := ep.Port
+	if port <= 0 {
+		port = 443
+	}
+	mtu := snap.Warp.MTU
+	if mtu <= 0 {
+		mtu = 1280
+	}
+	udpTimeout := snap.Warp.UDPTimeoutSec
+	if udpTimeout <= 0 {
+		udpTimeout = 120
+	}
+
+	args := []string{
+		"-c", sl.info.ConfigPath,
+		"socks",
+		"-b", "127.0.0.1",
+		"-p", strconv.Itoa(sl.info.Port),
+		"-P", strconv.Itoa(port),
+		"-s", sni,
+		"-m", strconv.Itoa(mtu),
+		"--always-reconnect",
+		"--udp-timeout", fmt.Sprintf("%ds", udpTimeout),
+	}
+	if ep.Transport == "h2" {
+		args = append(args, "--http2")
+	}
+	if ep.IPVersion == 6 {
+		args = append(args, "-6")
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(runCtx, snap.Paths.UsqueBin, args...)
+	stdout, _ := cmd.StdoutPipe()
+	stderr, _ := cmd.StderrPipe()
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		sl.info.State = SlotUnhealthy
+		sl.info.LastError = err.Error()
+		m.mu.Unlock()
+		return nil, fmt.Errorf("start usque slot %d: %w", slotIdx, err)
+	}
+
+	epCopy := ep
+	sl.cmd = cmd
+	sl.cancel = cancel
+	sl.done = make(chan struct{})
+	sl.info.State = SlotStarting
+	sl.info.Role = role
+	sl.info.Endpoint = &epCopy
+	sl.info.PID = cmd.Process.Pid
+	sl.info.StartedAt = time.Now().Unix()
+	sl.info.LastError = ""
+
+	if role == "primary" {
+		m.primary = slotIdx
+	} else if role == "standby" {
+		m.standby = slotIdx
+	}
+
+	slotPort := sl.info.Port
+	doneCh := sl.done
+	m.mu.Unlock()
+
+	m.bus.Infof("usque", "Started %s (pid=%d, 127.0.0.1:%d -> %s:%d %s sni=%s)",
+		sl.info.Tag, cmd.Process.Pid, slotPort, ep.IP, port, ep.Transport, sni)
+
+	go m.pipeLogs(sl.info.Tag, stdout)
+	go m.pipeLogs(sl.info.Tag, stderr)
+	go func() {
+		err := cmd.Wait()
+		close(doneCh)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.slots[slotIdx].done == doneCh {
+			m.slots[slotIdx].info.PID = 0
+			if err != nil && runCtx.Err() == nil {
+				m.slots[slotIdx].info.State = SlotUnhealthy
+				m.slots[slotIdx].info.LastError = err.Error()
+				m.bus.Warnf("usque", "%s exited unexpectedly: %v", m.slots[slotIdx].info.Tag, err)
+			} else {
+				m.slots[slotIdx].info.State = SlotStopped
+			}
+		}
+	}()
+
+	// Wait for local SOCKS5 listener readiness
+	waitDeadline := time.Now().Add(8 * time.Second)
+	addr := fmt.Sprintf("127.0.0.1:%d", slotPort)
+	ready := false
+	for time.Now().Before(waitDeadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-doneCh:
+			m.mu.Lock()
+			errMsg := m.slots[slotIdx].info.LastError
+			m.mu.Unlock()
+			return nil, fmt.Errorf("usque slot %d exited early: %s", slotIdx, errMsg)
+		default:
+		}
+		conn, dialErr := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ready {
+		m.StopSlot(slotIdx)
+		return nil, fmt.Errorf("usque slot %d SOCKS port %d did not become ready", slotIdx, slotPort)
+	}
+
+	m.mu.Lock()
+	m.slots[slotIdx].info.State = SlotReady
+	infoCopy := m.slots[slotIdx].info
+	m.mu.Unlock()
+	return &infoCopy, nil
+}
+
+func (m *Manager) pipeLogs(tag string, r io.ReadCloser) {
+	if r == nil {
+		return
+	}
+	defer r.Close()
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := sc.Text()
+		if line != "" {
+			m.bus.Infof("usque", "[%s] %s", tag, line)
+		}
+	}
+}
+
+func (m *Manager) StopSlot(slotIdx int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopSlotLocked(slotIdx)
+}
+
+func (m *Manager) stopSlotLocked(slotIdx int) {
+	sl, ok := m.slots[slotIdx]
+	if !ok {
+		return
+	}
+	if sl.cancel != nil {
+		sl.cancel()
+		sl.cancel = nil
+	}
+	if sl.cmd != nil && sl.cmd.Process != nil {
+		_ = sl.cmd.Process.Kill()
+	}
+	sl.cmd = nil
+	sl.info.State = SlotStopped
+	sl.info.Role = "idle"
+	sl.info.PID = 0
+	if m.primary == slotIdx {
+		m.primary = 0
+	}
+	if m.standby == slotIdx {
+		m.standby = 0
+	}
+}
+
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := 1; i <= 3; i++ {
+		m.stopSlotLocked(i)
+	}
+}
+
+// DrainSlot marks a slot as draining and stops it after the grace period so active streams finish cleanly.
+func (m *Manager) DrainSlot(slotIdx int, grace time.Duration) {
+	m.mu.Lock()
+	sl, ok := m.slots[slotIdx]
+	if !ok || sl.info.State == SlotStopped {
+		m.mu.Unlock()
+		return
+	}
+	sl.info.State = SlotDraining
+	sl.info.Role = "idle"
+	if m.primary == slotIdx {
+		m.primary = 0
+	}
+	if m.standby == slotIdx {
+		m.standby = 0
+	}
+	done := sl.done
+	m.mu.Unlock()
+
+	m.bus.Infof("usque", "Draining %s for %s before shutdown", sl.info.Tag, grace)
+	go func() {
+		select {
+		case <-time.After(grace):
+			m.StopSlot(slotIdx)
+		case <-done:
+		}
+	}()
+}
+
+// ActivateEndpoint performs a Blue-Green switch: starts candidate in a free slot, probes it,
+// switches sing-box selector atomically, and drains the previous primary slot.
+func (m *Manager) ActivateEndpoint(
+	ctx context.Context,
+	ep store.Endpoint,
+	probeFn func(ctx context.Context, socksAddr string) error,
+	switchFn func(ctx context.Context, slotTag string) error,
+) (*SlotInfo, error) {
+	m.mu.Lock()
+	oldPrimary := m.primary
+	// Check if already running on standby slot
+	for i := 1; i <= 3; i++ {
+		sl := m.slots[i]
+		if sl.info.State == SlotReady && sl.info.Endpoint != nil &&
+			sl.info.Endpoint.IP == ep.IP && sl.info.Endpoint.Port == ep.Port &&
+			sl.info.Endpoint.Transport == ep.Transport && sl.info.Endpoint.SNI == ep.SNI {
+			tag := sl.info.Tag
+			addr := fmt.Sprintf("127.0.0.1:%d", sl.info.Port)
+			m.mu.Unlock()
+			if probeFn != nil {
+				if err := probeFn(ctx, addr); err != nil {
+					goto freshStart
+				}
+			}
+			if switchFn != nil {
+				if err := switchFn(ctx, tag); err != nil {
+					return nil, err
+				}
+			}
+			m.mu.Lock()
+			if oldPrimary != 0 && oldPrimary != i {
+				m.slots[oldPrimary].info.Role = "standby"
+				m.standby = oldPrimary
+			}
+			m.slots[i].info.Role = "primary"
+			m.primary = i
+			infoCopy := m.slots[i].info
+			m.mu.Unlock()
+			return &infoCopy, nil
+		}
+	}
+
+freshStart:
+	m.mu.Lock()
+	newSlot := m.pickFreeSlotLocked()
+	oldPrimary = m.primary
+	m.mu.Unlock()
+
+	info, err := m.StartSlot(ctx, newSlot, ep, "staging")
+	if err != nil {
+		return nil, err
+	}
+
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", info.Port)
+	if probeFn != nil {
+		if err := probeFn(ctx, socksAddr); err != nil {
+			m.StopSlot(newSlot)
+			return nil, fmt.Errorf("new slot %s failed live tunnel probe: %w", info.Tag, err)
+		}
+	}
+
+	if switchFn != nil {
+		if err := switchFn(ctx, info.Tag); err != nil {
+			m.StopSlot(newSlot)
+			return nil, fmt.Errorf("switch sing-box selector to %s: %w", info.Tag, err)
+		}
+	}
+
+	m.mu.Lock()
+	m.slots[newSlot].info.Role = "primary"
+	m.primary = newSlot
+	infoCopy := m.slots[newSlot].info
+	m.mu.Unlock()
+
+	if oldPrimary != 0 && oldPrimary != newSlot {
+		m.DrainSlot(oldPrimary, 30*time.Second)
+	}
+	return &infoCopy, nil
+}
+
+// EnsureStandby starts a standby usque slot on a free slot index.
+func (m *Manager) EnsureStandby(ctx context.Context, ep store.Endpoint) (*SlotInfo, error) {
+	m.mu.Lock()
+	// Avoid duplicating primary
+	if m.primary != 0 && m.slots[m.primary].info.Endpoint != nil {
+		p := m.slots[m.primary].info.Endpoint
+		if p.IP == ep.IP && p.Port == ep.Port && p.Transport == ep.Transport {
+			m.mu.Unlock()
+			return nil, nil
+		}
+	}
+	if m.standby != 0 && m.slots[m.standby].info.State == SlotReady && m.slots[m.standby].info.Endpoint != nil {
+		sb := m.slots[m.standby].info.Endpoint
+		if sb.IP == ep.IP && sb.Port == ep.Port && sb.Transport == ep.Transport {
+			infoCopy := m.slots[m.standby].info
+			m.mu.Unlock()
+			return &infoCopy, nil
+		}
+	}
+	target := m.standby
+	if target == 0 || target == m.primary {
+		target = m.pickFreeSlotLocked()
+	}
+	m.mu.Unlock()
+	return m.StartSlot(ctx, target, ep, "standby")
+}

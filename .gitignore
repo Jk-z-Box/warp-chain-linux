@@ -1,0 +1,15 @@
+# Binaries & build artifacts
+/warp-chain-d
+/dist/
+/web/node_modules/
+/web/dist/
+/webembed/dist/*
+!/webembed/dist/.gitkeep
+*.tar.gz
+*.zip
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+.env

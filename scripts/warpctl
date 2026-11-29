@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="Jk-z-Box/warp-chain-linux"
+CONFIG_FILE="/etc/warp-chain/config.json"
+STATE_FILE="/var/lib/warp-chain/runtime/state.json"
+SERVICE_NAME="warp-chain"
+BIN_DIR="/usr/local/bin"
+
+red()    { printf "\033[1;31m%s\033[0m\n" "$*"; }
+green()  { printf "\033[1;32m%s\033[0m\n" "$*"; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
+cyan()   { printf "\033[1;36m%s\033[0m\n" "$*"; }
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    red "此操作需要 root 权限，请使用 sudo warpctl ..."
+    exit 1
+  fi
+}
+
+verify_cli_password() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  local stored_hash
+  stored_hash="$(jq -r '.cli.password_hash // ""' "$CONFIG_FILE" 2>/dev/null || true)"
+  if [[ -z "$stored_hash" ]]; then
+    return 0
+  fi
+  read -r -s -p "请输入 CLI 管理密码: " input_pw
+  echo ""
+  local input_hash
+  input_hash="$(printf "%s" "$input_pw" | sha256sum | awk '{print $1}')"
+  if [[ "$input_hash" != "$stored_hash" ]]; then
+    red "CLI 管理密码错误"
+    exit 1
+  fi
+}
+
+web_port() {
+  local addr
+  addr="$(jq -r '.web.listen_addr // "0.0.0.0:8790"' "$CONFIG_FILE" 2>/dev/null || echo "0.0.0.0:8790")"
+  echo "${addr##*:}"
+}
+
+api_login_token() {
+  local port user pass
+  port="$(web_port)"
+  user="$(jq -r '.web.username // "admin"' "$CONFIG_FILE")"
+  read -r -s -p "请输入 Web 面板密码 (${user}): " pass
+  echo ""
+  curl -fsS -X POST "http://127.0.0.1:${port}/api/auth/login" \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"${user}\",\"password\":\"${pass}\"}" | jq -r '.token // empty'
+}
+
+cmd_status() {
+  echo "======================================================="
+  cyan "  WARP Chain Linux 运行状态"
+  echo "======================================================="
+  local svc_state="inactive"
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    svc_state="active (running)"
+    printf "  守护服务   : \033[1;32m%s\033[0m\n" "$svc_state"
+  else
+    printf "  守护服务   : \033[1;31m%s\033[0m\n" "$svc_state"
+  fi
+
+  if [[ -f "$CONFIG_FILE" ]]; then
+    printf "  Web 面板   : %s (用户: %s)\n" \
+      "$(jq -r '.web.listen_addr' "$CONFIG_FILE")" \
+      "$(jq -r '.web.username' "$CONFIG_FILE")"
+    printf "  传输偏好   : IP=%s | 协议=%s | SNI=%s\n" \
+      "$(jq -r '.warp.ip_mode' "$CONFIG_FILE")" \
+      "$(jq -r '.warp.transport_pref' "$CONFIG_FILE")" \
+      "$(jq -r '.warp.default_sni' "$CONFIG_FILE")"
+  fi
+
+  if [[ -f "$STATE_FILE" ]]; then
+    printf "  当前版本   : %s\n" "$(jq -r '.version // "-"' "$STATE_FILE")"
+    printf "  WARP 注册  : %s\n" "$(jq -r '.warp_registered' "$STATE_FILE")"
+    printf "  sing-box   : running=%s (pid=%s)\n" \
+      "$(jq -r '.singbox.running' "$STATE_FILE")" \
+      "$(jq -r '.singbox.pid' "$STATE_FILE")"
+    printf "  主用节点   : %s:%s (%s) | Colo=%s | RTT=%sms | 带宽=%sMbps\n" \
+      "$(jq -r '.active_endpoint.ip // "-"' "$STATE_FILE")" \
+      "$(jq -r '.active_endpoint.port // "-"' "$STATE_FILE")" \
+      "$(jq -r '.active_endpoint.transport // "-"' "$STATE_FILE")" \
+      "$(jq -r '.colo // "-"' "$STATE_FILE")" \
+      "$(jq -r '.active_endpoint.tun_rtt_ms // "-"' "$STATE_FILE")" \
+      "$(jq -r '.active_endpoint.speed_mbps // "-"' "$STATE_FILE")"
+    printf "  落地出口   : %s (%s)\n" \
+      "$(jq -r '.exit_ip // "-"' "$STATE_FILE")" \
+      "$(jq -r '.exit_country // "-"' "$STATE_FILE")"
+    printf "  优选扫描   : running=%s | 今日次数=%s | phase=%s\n" \
+      "$(jq -r '.scan.running' "$STATE_FILE")" \
+      "$(jq -r '.scan.scans_today' "$STATE_FILE")" \
+      "$(jq -r '.scan.phase' "$STATE_FILE")"
+  else
+    yellow "  暂无 runtime state.json，服务可能尚未完成初始化"
+  fi
+  echo "======================================================="
+}
+
+cmd_start() {
+  require_root; verify_cli_password
+  systemctl start "$SERVICE_NAME"
+  green "warp-chain 已启动"
+}
+
+cmd_stop() {
+  require_root; verify_cli_password
+  systemctl stop "$SERVICE_NAME"
+  yellow "warp-chain 已停止"
+}
+
+cmd_restart() {
+  require_root; verify_cli_password
+  systemctl restart "$SERVICE_NAME"
+  green "warp-chain 已重启"
+}
+
+cmd_logs() {
+  journalctl -u "$SERVICE_NAME" -f -n 80 --no-pager
+}
+
+cmd_scan() {
+  require_root; verify_cli_password
+  local tok port
+  port="$(web_port)"
+  tok="$(api_login_token)"
+  [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
+  curl -fsS -X POST "http://127.0.0.1:${port}/api/scanner/start" \
+    -H "Authorization: Bearer ${tok}" \
+    -H "Content-Type: application/json" \
+    -d '{"with_speed":true}' | jq .
+  green "已触发含带宽测速的 WARP Endpoint 优选"
+}
+
+cmd_nodes() {
+  require_root
+  local tok port
+  port="$(web_port)"
+  tok="$(api_login_token)"
+  [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
+  echo "--- Top 15 WARP Endpoints ---"
+  curl -fsS "http://127.0.0.1:${port}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
+    jq -r '.[0:15][] | "\(.id)\t\(.ip):\(.port)\t\(.transport)\t\(.colo)\tRTT=\(.tun_rtt_ms)ms\tBW=\(.speed_mbps)Mbps\tScore=\(.score)\t[\(.status)]"' | column -t
+}
+
+cmd_switch() {
+  require_root; verify_cli_password
+  local ep_id="${1:-}"
+  local tok port
+  port="$(web_port)"
+  tok="$(api_login_token)"
+  [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
+  if [[ -z "$ep_id" ]]; then
+    curl -fsS "http://127.0.0.1:${port}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
+      jq -r '.[0:15][] | "\(.id)\t\(.ip):\(.port)\t\(.transport)\t\(.colo)\tRTT=\(.tun_rtt_ms)ms\tScore=\(.score)\t[\(.status)]"' | column -t
+    read -r -p "输入要激活的 Endpoint ID: " ep_id
+  fi
+  curl -fsS -X POST "http://127.0.0.1:${port}/api/warp/switch" \
+    -H "Authorization: Bearer ${tok}" \
+    -H "Content-Type: application/json" \
+    -d "{\"endpoint_id\":${ep_id}}" | jq .
+}
+
+cmd_config() {
+  require_root; verify_cli_password
+  echo "1) 修改 Web 端口"
+  echo "2) 重置 Web 登录密码"
+  echo "3) 设置/清除 CLI 密码"
+  echo "4) 修改传输偏好 (auto/h3/h2) 与 IP栈 (auto/ipv4/ipv6/dual)"
+  echo "5) 修改 GitHub 加速镜像"
+  echo "6) 直接编辑 config.json (${EDITOR:-nano})"
+  read -r -p "请选择 [1-6]: " c
+  case "$c" in
+    1)
+      read -r -p "新监听地址 (如 0.0.0.0:8790): " addr
+      tmp="$(mktemp)"
+      jq --arg a "$addr" '.web.listen_addr=$a' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+      systemctl restart "$SERVICE_NAME"
+      green "Web 地址已更新并重启服务"
+      ;;
+    2)
+      read -r -s -p "新 Web 密码 (至少6位): " pw; echo ""
+      "${BIN_DIR}/warp-chain-d" --config "$CONFIG_FILE" --set-web-password "$pw"
+      systemctl restart "$SERVICE_NAME"
+      green "Web 密码已更新"
+      ;;
+    3)
+      read -r -s -p "新 CLI 密码 (留空清除密码): " cpw; echo ""
+      local ch=""
+      [[ -n "$cpw" ]] && ch="$(printf "%s" "$cpw" | sha256sum | awk '{print $1}')"
+      tmp="$(mktemp)"
+      jq --arg h "$ch" '.cli.password_hash=$h' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+      green "CLI 密码已更新"
+      ;;
+    4)
+      read -r -p "传输偏好 (auto/h3/h2): " tp
+      read -r -p "IP 栈模式 (auto/ipv4/ipv6/dual): " ipm
+      tmp="$(mktemp)"
+      jq --arg tp "$tp" --arg ipm "$ipm" '.warp.transport_pref=$tp | .warp.ip_mode=$ipm' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+      systemctl restart "$SERVICE_NAME"
+      green "已更新并重启服务"
+      ;;
+    5)
+      read -r -p "GitHub 加速镜像 (留空直连): " gm
+      tmp="$(mktemp)"
+      jq --arg gm "$gm" '.network.github_mirror=$gm' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+      systemctl restart "$SERVICE_NAME"
+      green "已更新 GitHub 镜像配置"
+      ;;
+    6)
+      "${EDITOR:-vi}" "$CONFIG_FILE"
+      systemctl restart "$SERVICE_NAME"
+      ;;
+    *) yellow "无效选择" ;;
+  esac
+}
+
+cmd_doctor() {
+  echo "--- 环境自检 (Doctor) ---"
+  for b in warp-chain-d usque sing-box warpscout warpctl; do
+    if command -v "$b" >/dev/null 2>&1; then
+      green "[OK] $b -> $(command -v "$b")"
+    else
+      red "[MISSING] $b"
+    fi
+  done
+  [[ -c /dev/net/tun ]] && green "[OK] /dev/net/tun 可用" || yellow "[WARN] /dev/net/tun 不存在 (SOCKS 模式不受影响)"
+  printf "BBR: %s\n" "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown)"
+  "${BIN_DIR}/sing-box" check -c /var/lib/warp-chain/runtime/sing-box.json 2>&1 || true
+}
+
+cmd_update() {
+  require_root; verify_cli_password
+  local arch_raw arch mirror=""
+  arch_raw="$(uname -m)"
+  case "$arch_raw" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) red "不支持的架构 $arch_raw"; exit 1 ;;
+  esac
+  if [[ -f "$CONFIG_FILE" ]]; then
+    mirror="$(jq -r '.network.github_mirror // ""' "$CONFIG_FILE")"
+  fi
+  local prefix=""
+  [[ -n "$mirror" ]] && prefix="${mirror%/}/"
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  local cur_ver latest_ver
+  cur_ver="$("${BIN_DIR}/warp-chain-d" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
+  latest_ver="$(curl -fsSL "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty')"
+  echo "当前版本: ${cur_ver} | 最新版本: ${latest_ver:-获取失败}"
+  if [[ -n "$latest_ver" && "$latest_ver" == "$cur_ver" ]]; then
+    green "已是最新版本"
+    return
+  fi
+
+  cyan "正在下载更新包 (${arch})..."
+  curl -fsSL "${prefix}https://github.com/${REPO}/releases/latest/download/warp-chain-linux-${arch}.tar.gz" -o "${tmp}/pkg.tar.gz"
+  curl -fsSL "${prefix}https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "${tmp}/checksums.txt"
+  (cd "$tmp" && grep "warp-chain-linux-${arch}.tar.gz" checksums.txt | sed "s/warp-chain-linux-${arch}.tar.gz/pkg.tar.gz/" | sha256sum -c -)
+
+  tar -xzf "${tmp}/pkg.tar.gz" -C "${tmp}"
+  install -m 0755 "${tmp}/warp-chain-d" "${BIN_DIR}/warp-chain-d"
+  [[ -f "${tmp}/scripts/warpctl" ]] && install -m 0755 "${tmp}/scripts/warpctl" "${BIN_DIR}/warpctl"
+  systemctl restart "$SERVICE_NAME"
+  green "更新完成并已重启服务 (配置与数据库已完整保留)"
+}
+
+cmd_uninstall() {
+  require_root; verify_cli_password
+  read -r -p "确认停止并卸载 WARP Chain Linux? (y/N): " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || { echo "已取消"; return; }
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+  systemctl daemon-reload
+  rm -f "${BIN_DIR}/warp-chain-d" "${BIN_DIR}/warpctl" "${BIN_DIR}/usque" "${BIN_DIR}/sing-box" "${BIN_DIR}/warpscout"
+  rm -f /etc/sysctl.d/99-warp-chain.conf
+
+  read -r -p "是否同时删除配置与数据库 (/etc/warp-chain 与 /var/lib/warp-chain)? (y/N): " purge
+  if [[ "$purge" =~ ^[Yy]$ ]]; then
+    rm -rf /etc/warp-chain /var/lib/warp-chain
+    green "已彻底卸载并清理所有数据"
+  else
+    green "已卸载程序与服务（保留了配置与数据库）"
+  fi
+}
+
+menu() {
+  while true; do
+    clear || true
+    cmd_status
+    echo ""
+    echo "  1) 启动服务 (start)          6) 查看候选池与节点 (nodes)"
+    echo "  2) 停止服务 (stop)           7) 手动切换节点 (switch)"
+    echo "  3) 重启服务 (restart)        8) 修改配置与密码 (config)"
+    echo "  4) 实时日志 (logs)           9) 检查更新 (update)"
+    echo "  5) 立即优选扫描 (scan)      10) 环境诊断 (doctor)"
+    echo " 11) 一键卸载 (uninstall)      0) 退出"
+    echo ""
+    read -r -p "请选择操作 [0-11]: " choice || exit 0
+    case "$choice" in
+      1) cmd_start; read -r -p "按回车继续..." _ ;;
+      2) cmd_stop; read -r -p "按回车继续..." _ ;;
+      3) cmd_restart; read -r -p "按回车继续..." _ ;;
+      4) cmd_logs ;;
+      5) cmd_scan; read -r -p "按回车继续..." _ ;;
+      6) cmd_nodes; read -r -p "按回车继续..." _ ;;
+      7) cmd_switch; read -r -p "按回车继续..." _ ;;
+      8) cmd_config; read -r -p "按回车继续..." _ ;;
+      9) cmd_update; read -r -p "按回车继续..." _ ;;
+      10) cmd_doctor; read -r -p "按回车继续..." _ ;;
+      11) cmd_uninstall; exit 0 ;;
+      0) exit 0 ;;
+      *) yellow "无效选项"; sleep 1 ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  menu) menu ;;
+  status) cmd_status ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  logs) cmd_logs ;;
+  scan) cmd_scan ;;
+  nodes) cmd_nodes ;;
+  switch) shift; cmd_switch "${1:-}" ;;
+  config) cmd_config ;;
+  doctor) cmd_doctor ;;
+  update) cmd_update ;;
+  uninstall) cmd_uninstall ;;
+  *)
+    echo "用法: warpctl [menu|status|start|stop|restart|logs|scan|nodes|switch <id>|config|doctor|update|uninstall]"
+    exit 1
+    ;;
+esac
