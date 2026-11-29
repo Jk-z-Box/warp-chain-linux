@@ -255,3 +255,53 @@ func TestCooldownIsolationAndRecoveryAndLists(t *testing.T) {
 		t.Fatalf("expected unbanned candidate after ClearAllLists, got %s", restored.Status)
 	}
 }
+
+func TestIPModeSwitchEvictsIncompatiblePool(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Paths.DataDir = dir
+	cfg.Warp.IPMode = "dual"
+
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bus := logbus.New(50)
+	uq := usque.NewManager(cfg, bus)
+	sb := singbox.NewManager(cfg, st, bus)
+	mon := NewMonitor(cfg, st, uq, sb, bus, "test")
+
+	v4 := store.Endpoint{IP: "162.159.198.20", Port: 443, IPVersion: 4, Transport: "h2", TunRTTMs: 120, Score: 55, Status: "candidate"}
+	v6 := store.Endpoint{IP: "2606:4700:103::2", Port: 8095, IPVersion: 6, Transport: "h3", TunRTTMs: 140, Score: 60, Status: "candidate"}
+	for _, ep := range []*store.Endpoint{&v4, &v6} {
+		if err := st.UpsertEndpoint(ep); err != nil {
+			t.Fatal(err)
+		}
+		ep.InPool = true
+		ep.PoolRole = "pool"
+		if err := st.SaveEndpointMetrics(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := cfg.Update(func(c *config.AppConfig) error {
+		c.Warp.IPMode = "ipv6"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mon.OnConfigUpdated(context.Background())
+
+	poolEps, err := st.ListPoolEndpoints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(poolEps) != 1 || poolEps[0].IPVersion != 6 {
+		t.Fatalf("expected only IPv6 node remaining in pool after switching ip_mode=ipv6, got: %+v", poolEps)
+	}
+}

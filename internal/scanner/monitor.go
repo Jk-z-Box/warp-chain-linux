@@ -91,9 +91,40 @@ type Monitor struct {
 	lastHealthAt      time.Time
 	lastRecoveryAt    time.Time
 	lastBlacklistAt   time.Time
+	lastStackCheckAt  time.Time
 
 	evMu   sync.Mutex
 	evSubs map[chan map[string]any]struct{}
+}
+
+func (m *Monitor) stackFlags() (bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasIPv4, m.hasIPv6
+}
+
+func (m *Monitor) refreshHostStacks() {
+	dCtx, dCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	host := sysnet.Detect(dCtx)
+	dCancel()
+	if !host.HasIPv4 && !host.HasIPv6 {
+		return
+	}
+	m.mu.Lock()
+	prev4, prev6 := m.hasIPv4, m.hasIPv6
+	if host.HasIPv4 {
+		m.hasIPv4 = true
+	}
+	if host.HasIPv6 {
+		m.hasIPv6 = true
+	}
+	m.mu.Unlock()
+	if !prev6 && host.HasIPv6 {
+		m.bus.Infof("scanner", "Detected IPv6 connectivity (%s), enabling IPv6 endpoints", host.PublicIPv6)
+	}
+	if !prev4 && host.HasIPv4 {
+		m.bus.Infof("scanner", "Detected IPv4 connectivity (%s), enabling IPv4 endpoints", host.PublicIPv4)
+	}
 }
 
 func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *singbox.Manager, bus *logbus.Bus, version string) *Monitor {
@@ -152,10 +183,11 @@ func (m *Monitor) allowsEndpointIgnoreBlacklist(ep store.Endpoint, snap config.C
 	case "dual":
 		return true
 	default: // auto
-		if ep.IPVersion == 6 && !m.hasIPv6 {
+		hasV4, hasV6 := m.stackFlags()
+		if ep.IPVersion == 6 && !hasV6 {
 			return false
 		}
-		if ep.IPVersion == 4 && !m.hasIPv4 {
+		if ep.IPVersion == 4 && !hasV4 {
 			return false
 		}
 		return true
@@ -210,6 +242,12 @@ func (m *Monitor) loop(ctx context.Context) {
 			hasAcc := m.usque.HasAccount()
 			if hasAcc && m.usque.PrimaryInfo() == nil {
 				_ = m.BootstrapInitialTunnel(ctx)
+			}
+
+			hasV4, hasV6 := m.stackFlags()
+			if (!hasV6 || !hasV4) && now.Sub(m.lastStackCheckAt) >= 60*time.Second {
+				m.lastStackCheckAt = now
+				m.refreshHostStacks()
 			}
 
 			latInt := time.Duration(snap.Scanner.LatencyMonitorIntervalSec) * time.Second
@@ -775,11 +813,12 @@ func (m *Monitor) tryReenterRecoveredNode(ctx context.Context, ep *store.Endpoin
 }
 
 func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint) {
+	snap := m.cfg.Snapshot()
 	// 1. Prefer ready standby or healthy pool members (including exempt pool)
 	poolEps, _ := m.store.ListPoolEndpoints()
 	for _, targetStatus := range []string{"standby", "candidate", "active"} {
 		for _, ep := range poolEps {
-			if ep.ID == failed.ID || ep.Status != targetStatus || ep.Status == "banned" || ep.Status == "cooldown" {
+			if ep.ID == failed.ID || ep.Status != targetStatus || !m.allowsEndpoint(ep, snap) {
 				continue
 			}
 			if _, err := m.ActivateEndpoint(ctx, ep, "Auto failover from unhealthy primary"); err == nil {
@@ -793,7 +832,7 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 		return
 	}
 	for _, ep := range eps {
-		if ep.ID == failed.ID {
+		if ep.ID == failed.ID || !m.allowsEndpoint(ep, snap) {
 			continue
 		}
 		if _, err := m.ActivateEndpoint(ctx, ep, "Fallback failover from unhealthy primary"); err == nil {
@@ -987,19 +1026,26 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 			protos = []string{"masque-h2"}
 		}
 
+		hasV4, hasV6 := m.stackFlags()
+		runV4 := snap.Warp.IPMode == "ipv4" || snap.Warp.IPMode == "dual" || (snap.Warp.IPMode == "auto" && hasV4)
+		runV6 := snap.Warp.IPMode == "ipv6" || (hasV6 && (snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto"))
+
 		for _, proto := range protos {
 			if ctx.Err() != nil {
 				break
 			}
 			stageName := "l2_" + proto
-			updateProgress(stageName, 0, 0, "")
-			_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, false, "",
-				func(phase string, done, total int) {
-					updateProgress(stageName+"_"+phase, done, total, "")
-				},
-				recordValid,
-			)
-			if m.hasIPv6 && (snap.Warp.IPMode == "ipv6" || snap.Warp.IPMode == "dual" || snap.Warp.IPMode == "auto") {
+			if runV4 {
+				updateProgress(stageName, 0, 0, "")
+				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, false, false, "",
+					func(phase string, done, total int) {
+						updateProgress(stageName+"_"+phase, done, total, "")
+					},
+					recordValid,
+				)
+			}
+			if runV6 && ctx.Err() == nil {
+				updateProgress(stageName+"_v6", 0, 0, "")
 				_ = RunWarpscoutScan(ctx, snap, m.bus, proto, snap.Warp.DefaultSNI, true, false, "",
 					func(phase string, done, total int) {
 						updateProgress(stageName+"_v6_"+phase, done, total, "")
@@ -1048,20 +1094,40 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 				}
 				batch := l1Port443[start:end]
 				if snap.Scanner.ScanProbeMode == "masque_tunnel" {
-					ips := make([]string, 0, len(batch))
+					var v4IPs, v6IPs []string
 					for _, b := range batch {
-						ips = append(ips, b.IP)
+						if b.IPVersion == 6 {
+							v6IPs = append(v6IPs, b.IP)
+						} else {
+							v4IPs = append(v4IPs, b.IP)
+						}
 					}
-					updateProgress("l2_batch_masque_h2", end, len(l1Port443), ips[0])
-					_ = RunWarpscoutScanWithOpts(batchCtx, snap, m.bus, WarpscoutOptions{
-						Proto:          "masque-h2",
-						SNI:            snap.Warp.DefaultSNI,
-						Target:         strings.Join(ips, ","),
-						Port:           443,
-						TunnelJobs:     snap.Scanner.ScanProbeConcurrency,
-						TimeoutSec:     2,
-						MasqueAttempts: 1,
-					}, nil, recordValid)
+					if len(v4IPs) > 0 && batchCtx.Err() == nil {
+						updateProgress("l2_batch_masque_h2", end, len(l1Port443), v4IPs[0])
+						_ = RunWarpscoutScanWithOpts(batchCtx, snap, m.bus, WarpscoutOptions{
+							Proto:          "masque-h2",
+							SNI:            snap.Warp.DefaultSNI,
+							IPv6:           false,
+							Target:         strings.Join(v4IPs, ","),
+							Port:           443,
+							TunnelJobs:     snap.Scanner.ScanProbeConcurrency,
+							TimeoutSec:     2,
+							MasqueAttempts: 1,
+						}, nil, recordValid)
+					}
+					if len(v6IPs) > 0 && batchCtx.Err() == nil {
+						updateProgress("l2_batch_masque_h2_v6", end, len(l1Port443), v6IPs[0])
+						_ = RunWarpscoutScanWithOpts(batchCtx, snap, m.bus, WarpscoutOptions{
+							Proto:          "masque-h2",
+							SNI:            snap.Warp.DefaultSNI,
+							IPv6:           true,
+							Target:         strings.Join(v6IPs, ","),
+							Port:           443,
+							TunnelJobs:     snap.Scanner.ScanProbeConcurrency,
+							TimeoutSec:     2,
+							MasqueAttempts: 1,
+						}, nil, recordValid)
+					}
 				} else {
 					updateProgress("l2_batch_"+snap.Scanner.ScanProbeMode, end, len(l1Port443), "")
 					RateLimitedBatch(batchCtx, batch, snap.Scanner.ScanProbeConcurrency, snap.Scanner.RateLimitPPS, func(cand store.Endpoint) {
@@ -1192,7 +1258,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	curPool, _ := m.store.ListPoolEndpoints()
 	var currentRegular []store.Endpoint
 	for _, ep := range curPool {
-		if ep.PoolRole != "exempt" {
+		if ep.PoolRole != "exempt" && m.allowsEndpoint(ep, snap) {
 			currentRegular = append(currentRegular, ep)
 		}
 	}

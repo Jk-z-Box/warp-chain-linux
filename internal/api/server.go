@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
@@ -25,14 +26,16 @@ import (
 )
 
 type Server struct {
-	cfg     *config.AppConfig
-	store   *store.Store
-	usque   *usque.Manager
-	singbox *singbox.Manager
-	monitor *scanner.Monitor
-	bus     *logbus.Bus
-	version string
-	host    sysnet.HostInfo
+	cfg             *config.AppConfig
+	store           *store.Store
+	usque           *usque.Manager
+	singbox         *singbox.Manager
+	monitor         *scanner.Monitor
+	bus             *logbus.Bus
+	version         string
+	hostMu          sync.RWMutex
+	host            sysnet.HostInfo
+	hostRefreshedAt time.Time
 }
 
 func NewServer(
@@ -47,15 +50,39 @@ func NewServer(
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	return &Server{
-		cfg:     cfg,
-		store:   st,
-		usque:   uq,
-		singbox: sb,
-		monitor: mon,
-		bus:     bus,
-		version: version,
-		host:    sysnet.Detect(ctx),
+		cfg:             cfg,
+		store:           st,
+		usque:           uq,
+		singbox:         sb,
+		monitor:         mon,
+		bus:             bus,
+		version:         version,
+		host:            sysnet.Detect(ctx),
+		hostRefreshedAt: time.Now(),
 	}
+}
+
+func (s *Server) currentHost() sysnet.HostInfo {
+	s.hostMu.RLock()
+	h := s.host
+	last := s.hostRefreshedAt
+	s.hostMu.RUnlock()
+
+	if (!h.HasIPv6 || !h.HasIPv4) && time.Since(last) >= 60*time.Second {
+		s.hostMu.Lock()
+		if (!s.host.HasIPv6 || !s.host.HasIPv4) && time.Since(s.hostRefreshedAt) >= 60*time.Second {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			fresh := sysnet.Detect(ctx)
+			cancel()
+			if fresh.HasIPv4 || fresh.HasIPv6 {
+				s.host = fresh
+			}
+			s.hostRefreshedAt = time.Now()
+		}
+		h = s.host
+		s.hostMu.Unlock()
+	}
+	return h
 }
 
 func (s *Server) Handler() http.Handler {
@@ -213,11 +240,12 @@ func (s *Server) defaultExternalHost() string {
 	if snap.Network.ExternalHost != "" {
 		return snap.Network.ExternalHost
 	}
-	if s.host.PublicIPv4 != "" {
-		return s.host.PublicIPv4
+	h := s.currentHost()
+	if h.PublicIPv4 != "" {
+		return h.PublicIPv4
 	}
-	if s.host.PublicIPv6 != "" {
-		return s.host.PublicIPv6
+	if h.PublicIPv6 != "" {
+		return h.PublicIPv6
 	}
 	return "127.0.0.1"
 }
@@ -303,7 +331,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	eps, _ := s.store.ListEndpoints("all", "all", 0)
 	writeJSON(w, 200, map[string]any{
 		"runtime":        st,
-		"host":           s.host,
+		"host":           s.currentHost(),
 		"external_host":  s.defaultExternalHost(),
 		"sub_token":      snap.Web.SubToken,
 		"inbounds_count": len(inbounds),

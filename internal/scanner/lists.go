@@ -273,6 +273,7 @@ func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {
 
 	primary := m.usque.PrimaryInfo()
 	var needFailover *store.Endpoint
+	failoverReason := "matched ip_blacklist"
 	evicted := 0
 
 	for i := range allEps {
@@ -293,9 +294,12 @@ func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {
 				if wasActive {
 					cp := ep
 					needFailover = &cp
+					failoverReason = "matched ip_blacklist"
 				}
 			}
-		} else if ep.Status == "banned" {
+			continue
+		}
+		if ep.Status == "banned" {
 			// Removed from ip_blacklist -> restore as candidate
 			ep.Status = "candidate"
 			ep.FailCount = 0
@@ -303,10 +307,28 @@ func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {
 			_ = m.store.SaveEndpointMetrics(&ep)
 			m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 		}
+		// Immediately evict nodes incompatible with current ip_mode from pool/standby/primary
+		if !m.allowsEndpointIgnoreBlacklist(ep, snap) {
+			wasActive := primary != nil && primary.Endpoint != nil && primary.Endpoint.ID == ep.ID
+			if ep.InPool || ep.Status == "standby" || wasActive {
+				ep.InPool = false
+				ep.PoolRole = ""
+				if ep.Status == "standby" || wasActive {
+					ep.Status = "candidate"
+				}
+				_ = m.store.SaveEndpointMetrics(&ep)
+				m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+				if wasActive && needFailover == nil {
+					cp := ep
+					needFailover = &cp
+					failoverReason = fmt.Sprintf("incompatible with ip_mode=%s", snap.Warp.IPMode)
+				}
+			}
+		}
 	}
 
 	if needFailover != nil {
-		m.bus.Warnf("scanner", "Active primary %s:%d matched blacklist; failing over immediately", needFailover.IP, needFailover.Port)
+		m.bus.Warnf("scanner", "Active primary %s:%d %s; failing over immediately", needFailover.IP, needFailover.Port, failoverReason)
 		m.failoverFromPrimary(ctx, *needFailover)
 	}
 
