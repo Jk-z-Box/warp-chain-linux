@@ -328,8 +328,13 @@ func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {
 	}
 
 	if needFailover != nil {
-		m.bus.Warnf("scanner", "Active primary %s:%d %s; failing over immediately", needFailover.IP, needFailover.Port, failoverReason)
-		m.failoverFromPrimary(ctx, *needFailover)
+		m.bus.Warnf("scanner", "Active primary %s:%d %s; failing over asynchronously", needFailover.IP, needFailover.Port, failoverReason)
+		target := *needFailover
+		go func() {
+			fCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			m.failoverFromPrimary(fCtx, target)
+		}()
 	}
 
 	m.refreshExemptPool(ctx, snap)

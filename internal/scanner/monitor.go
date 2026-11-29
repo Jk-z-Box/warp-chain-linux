@@ -816,25 +816,42 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 	snap := m.cfg.Snapshot()
 	// 1. Prefer ready standby or healthy pool members (including exempt pool)
 	poolEps, _ := m.store.ListPoolEndpoints()
+	tried := 0
 	for _, targetStatus := range []string{"standby", "candidate", "active"} {
 		for _, ep := range poolEps {
+			if ctx.Err() != nil || tried >= 6 {
+				break
+			}
 			if ep.ID == failed.ID || ep.Status != targetStatus || !m.allowsEndpoint(ep, snap) {
 				continue
 			}
+			tried++
 			if _, err := m.ActivateEndpoint(ctx, ep, "Auto failover from unhealthy primary"); err == nil {
 				return
 			}
 		}
 	}
-	// 2. Fallback to any healthy candidate in DB
-	eps, err := m.store.ListEndpoints("candidate", "all", 100)
+	// 2. Fallback to compatible verified candidates across full DB (limit 1500 so IPv6 rows past #100 are found)
+	eps, err := m.store.ListEndpoints("candidate", "all", 1500)
 	if err != nil {
 		return
 	}
+	var verified, unverified []store.Endpoint
 	for _, ep := range eps {
-		if ep.ID == failed.ID || !m.allowsEndpoint(ep, snap) {
+		if ep.ID == failed.ID || !m.allowsEndpoint(ep, snap) || !IsValidMASQUEEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
 			continue
 		}
+		if ep.TunRTTMs > 0 {
+			verified = append(verified, ep)
+		} else if ep.Transport == "h3" && ep.Port == 443 {
+			unverified = append(unverified, ep)
+		}
+	}
+	for _, ep := range append(verified, unverified...) {
+		if ctx.Err() != nil || tried >= 8 {
+			break
+		}
+		tried++
 		if _, err := m.ActivateEndpoint(ctx, ep, "Fallback failover from unhealthy primary"); err == nil {
 			return
 		}
