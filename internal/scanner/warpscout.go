@@ -163,7 +163,7 @@ func RunWarpscoutScanWithOpts(
 		}
 	}
 
-	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "4", "-stream-json", "-no-report", "-masque-sni", sni}
+	args := []string{"scan", "-p", proto, "-P", "-tun-ping-count", "5", "-stream-json", "-no-report", "-masque-sni", sni}
 	if opts.IPv6 {
 		args = append(args, "-6")
 	}

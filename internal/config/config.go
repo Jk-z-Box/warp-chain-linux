@@ -706,16 +706,25 @@ func (c *AppConfig) saveLocked() error {
 	return nil
 }
 
+func copyNonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 func (c *AppConfig) Snapshot() ConfigData {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	cp := c.ConfigData
-	cp.Scanner.Colos = append([]string(nil), c.Scanner.Colos...)
-	cp.Scanner.ExcludeColos = append([]string(nil), c.Scanner.ExcludeColos...)
-	cp.Scanner.PreferredColos = append([]string(nil), c.Scanner.PreferredColos...)
-	cp.Scanner.IPBlacklist = append([]string(nil), c.Scanner.IPBlacklist...)
-	cp.Scanner.PostPoolSpeedTest.ExemptList = append([]string(nil), c.Scanner.PostPoolSpeedTest.ExemptList...)
-	cp.Scanner.PostPoolSpeedTest.ForceTestList = append([]string(nil), c.Scanner.PostPoolSpeedTest.ForceTestList...)
+	cp.Scanner.Colos = copyNonNilStrings(c.Scanner.Colos)
+	cp.Scanner.ExcludeColos = copyNonNilStrings(c.Scanner.ExcludeColos)
+	cp.Scanner.PreferredColos = copyNonNilStrings(c.Scanner.PreferredColos)
+	cp.Scanner.IPBlacklist = copyNonNilStrings(c.Scanner.IPBlacklist)
+	cp.Scanner.PostPoolSpeedTest.ExemptList = copyNonNilStrings(c.Scanner.PostPoolSpeedTest.ExemptList)
+	cp.Scanner.PostPoolSpeedTest.ForceTestList = copyNonNilStrings(c.Scanner.PostPoolSpeedTest.ForceTestList)
 	return cp
 }
 
