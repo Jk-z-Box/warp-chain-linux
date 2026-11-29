@@ -254,7 +254,12 @@ cmd_update() {
 
   local cur_ver latest_ver
   cur_ver="$("${BIN_DIR}/warp-chain-d" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
-  latest_ver="$(curl -fsSL "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty')"
+  latest_ver="$(curl -fsSL --connect-timeout 8 --max-time 20 "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' || true)"
+  if [[ -z "$latest_ver" && -z "$prefix" ]]; then
+    yellow "GitHub 直连超时，自动切换加速镜像 https://ghfast.top ..."
+    prefix="https://ghfast.top/"
+    latest_ver="$(curl -fsSL --connect-timeout 10 --max-time 25 "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' || true)"
+  fi
   echo "当前版本: ${cur_ver} | 最新版本: ${latest_ver:-获取失败}"
   if [[ -n "$latest_ver" && "$latest_ver" == "$cur_ver" ]]; then
     green "已是最新版本"
@@ -262,8 +267,8 @@ cmd_update() {
   fi
 
   cyan "正在下载更新包 (${arch})..."
-  curl -fsSL "${prefix}https://github.com/${REPO}/releases/latest/download/warp-chain-linux-${arch}.tar.gz" -o "${tmp}/pkg.tar.gz"
-  curl -fsSL "${prefix}https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "${tmp}/checksums.txt"
+  curl -fsSL --connect-timeout 10 --max-time 120 "${prefix}https://github.com/${REPO}/releases/latest/download/warp-chain-linux-${arch}.tar.gz" -o "${tmp}/pkg.tar.gz"
+  curl -fsSL --connect-timeout 10 --max-time 30 "${prefix}https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "${tmp}/checksums.txt"
   (cd "$tmp" && grep "warp-chain-linux-${arch}.tar.gz" checksums.txt | sed "s/warp-chain-linux-${arch}.tar.gz/pkg.tar.gz/" | sha256sum -c -)
 
   tar -xzf "${tmp}/pkg.tar.gz" -C "${tmp}"

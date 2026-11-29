@@ -21,7 +21,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
-var Version = "v1.0.1"
+var Version = "v1.0.2"
 
 func main() {
 	cfgPath := flag.String("config", config.DefaultConfigPath, "Path to config.json")

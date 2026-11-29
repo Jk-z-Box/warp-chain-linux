@@ -305,6 +305,8 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 		"-P", strconv.Itoa(port),
 		"-s", sni,
 		"-m", strconv.Itoa(mtu),
+		"-d", "1.1.1.1",
+		"-d", "1.0.0.1",
 		"--always-reconnect",
 		"--udp-timeout", fmt.Sprintf("%ds", udpTimeout),
 	}

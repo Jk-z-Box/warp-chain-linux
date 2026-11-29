@@ -243,7 +243,7 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 	if traceURL == "" {
 		traceURL = "https://www.cloudflare.com/cdn-cgi/trace"
 	}
-	client := NewHTTPClient(socksAddr, "", 6*time.Second)
+	client := NewHTTPClient(socksAddr, "", 12*time.Second)
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
@@ -262,6 +262,22 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 		return 0, "", "", "", fmt.Errorf("trace status %d", resp.StatusCode)
 	}
 	rttMs = float64(time.Since(start).Microseconds()) / 1000.0
+
+	// If cold-start MASQUE handshake inflated the first RTT (>2s), take one quick
+	// follow-up sample over the now-warm tunnel for accurate steady-state RTT.
+	if rttMs > 2000 && ctx.Err() == nil {
+		warmStart := time.Now()
+		req2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+		if err2 == nil {
+			if resp2, err2 := client.Do(req2); err2 == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
+				_ = resp2.Body.Close()
+				if resp2.StatusCode < 400 {
+					rttMs = float64(time.Since(warmStart).Microseconds()) / 1000.0
+				}
+			}
+		}
+	}
 
 	for _, line := range strings.Split(string(body), "\n") {
 		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
