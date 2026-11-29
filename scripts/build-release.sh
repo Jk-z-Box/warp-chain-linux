@@ -10,6 +10,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Building Vue 3 Web UI..."
 (cd "${ROOT_DIR}/web" && npm ci && npm run build)
+touch "${ROOT_DIR}/webembed/dist/.gitkeep"
 
 for ARCH in amd64 arm64; do
   echo "==> Building warp-chain-d for linux/${ARCH}..."
