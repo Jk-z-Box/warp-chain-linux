@@ -1199,6 +1199,11 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid body")
 		return
 	}
+	if in.Listen == "" || in.Listen == "0.0.0.0" {
+		if h := s.currentHost(); h.HasIPv6 && !h.HasIPv4 {
+			in.Listen = "::"
+		}
+	}
 	if in.Tag == "" {
 		in.Tag = fmt.Sprintf("in-%s-%d", in.Protocol, in.Port)
 	}
@@ -1382,8 +1387,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 	snap := s.cfg.Snapshot()
-	client := scanner.NewHTTPClient(s.usque.ActiveSOCKSAddr(), snap.Network.BootstrapProxy, 8*time.Second)
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/repos/Jk-z-Box/warp-chain-linux/releases/latest", nil)
+	activeSocks := s.usque.ActiveSOCKSAddr()
+	client := scanner.NewHTTPClient(activeSocks, snap.Network.BootstrapProxy, 8*time.Second)
+	relURL := scanner.RewriteGitHubURL("https://api.github.com/repos/Jk-z-Box/warp-chain-linux/releases/latest", snap.Network.GitHubMirror, activeSocks)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, relURL, nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		writeError(w, 500, err.Error())

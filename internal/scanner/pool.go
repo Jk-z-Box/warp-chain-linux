@@ -188,7 +188,9 @@ func RewriteGitHubURL(rawURL, mirror, activeSocks string) string {
 	if activeSocks != "" || mirror == "" {
 		return rawURL
 	}
-	if strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") || strings.HasPrefix(rawURL, "https://github.com/") {
+	if strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") ||
+		strings.HasPrefix(rawURL, "https://github.com/") ||
+		strings.HasPrefix(rawURL, "https://api.github.com/") {
 		m := strings.TrimRight(mirror, "/")
 		return m + "/" + rawURL
 	}

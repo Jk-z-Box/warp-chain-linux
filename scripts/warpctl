@@ -42,13 +42,27 @@ web_port() {
   echo "${addr##*:}"
 }
 
-api_login_token() {
-  local port user pass
+local_api_base() {
+  local port
   port="$(web_port)"
+  if curl -gfsS --connect-timeout 2 "http://127.0.0.1:${port}/api/healthz" >/dev/null 2>&1; then
+    echo "http://127.0.0.1:${port}"
+    return 0
+  fi
+  if curl -gfsS --connect-timeout 2 "http://[::1]:${port}/api/healthz" >/dev/null 2>&1; then
+    echo "http://[::1]:${port}"
+    return 0
+  fi
+  echo "http://127.0.0.1:${port}"
+}
+
+api_login_token() {
+  local base user pass
+  base="$(local_api_base)"
   user="$(jq -r '.web.username // "admin"' "$CONFIG_FILE")"
   read -r -s -p "请输入 Web 面板密码 (${user}): " pass
   echo ""
-  curl -fsS -X POST "http://127.0.0.1:${port}/api/auth/login" \
+  curl -gfsS -X POST "${base}/api/auth/login" \
     -H "Content-Type: application/json" \
     -d "{\"username\":\"${user}\",\"password\":\"${pass}\"}" | jq -r '.token // empty'
 }
@@ -139,11 +153,11 @@ cmd_logs() {
 
 cmd_scan() {
   require_root; verify_cli_password
-  local tok port
-  port="$(web_port)"
+  local tok base
+  base="$(local_api_base)"
   tok="$(api_login_token)"
   [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
-  curl -fsS -X POST "http://127.0.0.1:${port}/api/scanner/start" \
+  curl -gfsS -X POST "${base}/api/scanner/start" \
     -H "Authorization: Bearer ${tok}" \
     -H "Content-Type: application/json" \
     -d '{"with_speed":true}' | jq .
@@ -152,28 +166,28 @@ cmd_scan() {
 
 cmd_nodes() {
   require_root
-  local tok port
-  port="$(web_port)"
+  local tok base
+  base="$(local_api_base)"
   tok="$(api_login_token)"
   [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
   echo "--- Top 15 WARP Endpoints ---"
-  curl -fsS "http://127.0.0.1:${port}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
+  curl -gfsS "${base}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
     jq -r '.[0:15][] | "\(.id)\t\(.ip):\(.port)\t\(.transport)\t\(.colo)\tRTT=\(.tun_rtt_ms)ms\tBW=\(.speed_mbps)Mbps\tScore=\(.score)\t[\(.status)]"' | column -t
 }
 
 cmd_switch() {
   require_root; verify_cli_password
   local ep_id="${1:-}"
-  local tok port
-  port="$(web_port)"
+  local tok base
+  base="$(local_api_base)"
   tok="$(api_login_token)"
   [[ -n "$tok" ]] || { red "登录失败"; exit 1; }
   if [[ -z "$ep_id" ]]; then
-    curl -fsS "http://127.0.0.1:${port}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
+    curl -gfsS "${base}/api/endpoints" -H "Authorization: Bearer ${tok}" | \
       jq -r '.[0:15][] | "\(.id)\t\(.ip):\(.port)\t\(.transport)\t\(.colo)\tRTT=\(.tun_rtt_ms)ms\tScore=\(.score)\t[\(.status)]"' | column -t
     read -r -p "输入要激活的 Endpoint ID: " ep_id
   fi
-  curl -fsS -X POST "http://127.0.0.1:${port}/api/warp/switch" \
+  curl -gfsS -X POST "${base}/api/warp/switch" \
     -H "Authorization: Bearer ${tok}" \
     -H "Content-Type: application/json" \
     -d "{\"endpoint_id\":${ep_id}}" | jq .
@@ -190,7 +204,7 @@ cmd_config() {
   read -r -p "请选择 [1-6]: " c
   case "$c" in
     1)
-      read -r -p "新监听地址 (如 0.0.0.0:8790): " addr
+      read -r -p "新监听地址 (如 0.0.0.0:8790 或 [::]:8790): " addr
       tmp="$(mktemp)"
       jq --arg a "$addr" '.web.listen_addr=$a' "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
       systemctl restart "$SERVICE_NAME"
@@ -266,23 +280,31 @@ cmd_update() {
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
-  local cur_ver latest_ver
+  local cur_ver latest_ver=""
   cur_ver="$("${BIN_DIR}/warp-chain-d" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
-  latest_ver="$(curl -fsSL --connect-timeout 8 --max-time 20 "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' || true)"
-  if [[ -z "$latest_ver" && -z "$prefix" ]]; then
-    yellow "GitHub 直连超时，自动切换加速镜像 https://ghfast.top ..."
-    prefix="https://ghfast.top/"
-    latest_ver="$(curl -fsSL --connect-timeout 10 --max-time 25 "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' || true)"
+  if [[ -z "$prefix" ]]; then
+    if ! curl -fsSL --connect-timeout 6 --max-time 12 "https://github.com/${REPO}/releases/latest/download/checksums.txt" 2>/dev/null | grep -q "warp-chain-linux-"; then
+      yellow "GitHub 直连超时（纯 IPv6 或受限网络），正在自动探测加速镜像..."
+      for m in "https://v6.gh-proxy.org" "https://v6.gh-proxy.com" "https://ghfast.top" "https://ghproxy.cfd" "https://gh.catmak.name" "https://gh.dpik.top"; do
+        if curl -fsSL --connect-timeout 5 --max-time 10 "${m}/https://github.com/${REPO}/releases/latest/download/checksums.txt" 2>/dev/null | grep -q "warp-chain-linux-"; then
+          prefix="${m}/"
+          green "自动选用 GitHub 加速镜像: ${m}"
+          break
+        fi
+      done
+    fi
   fi
-  echo "当前版本: ${cur_ver} | 最新版本: ${latest_ver:-获取失败}"
+
+  latest_ver="$(curl -fsSL --connect-timeout 8 --max-time 20 "${prefix}https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null || true)"
+  echo "当前版本: ${cur_ver} | 最新版本: ${latest_ver:-未知(尝试直接校对 checksums)}"
   if [[ -n "$latest_ver" && "$latest_ver" == "$cur_ver" ]]; then
     green "已是最新版本"
     return
   fi
 
   cyan "正在下载更新包 (${arch})..."
-  curl -fsSL --connect-timeout 10 --max-time 120 "${prefix}https://github.com/${REPO}/releases/latest/download/warp-chain-linux-${arch}.tar.gz" -o "${tmp}/pkg.tar.gz"
-  curl -fsSL --connect-timeout 10 --max-time 30 "${prefix}https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "${tmp}/checksums.txt"
+  curl -fsSL --connect-timeout 15 --max-time 180 "${prefix}https://github.com/${REPO}/releases/latest/download/warp-chain-linux-${arch}.tar.gz" -o "${tmp}/pkg.tar.gz"
+  curl -fsSL --connect-timeout 15 --max-time 30 "${prefix}https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "${tmp}/checksums.txt"
   (cd "$tmp" && grep "warp-chain-linux-${arch}.tar.gz" checksums.txt | sed "s/warp-chain-linux-${arch}.tar.gz/pkg.tar.gz/" | sha256sum -c -)
 
   tar -xzf "${tmp}/pkg.tar.gz" -C "${tmp}"
