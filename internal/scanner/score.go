@@ -214,6 +214,56 @@ func HealthIntervalForTier(ep store.Endpoint, cfg config.ScannerConfig) time.Dur
 	}
 }
 
+// CompareEndpoints returns true if endpoint a ranks strictly higher than endpoint b
+// under cfg.SelectionMode ("latency" by default, or "score").
+func CompareEndpoints(a, b store.Endpoint, cfg config.ScannerConfig) bool {
+	if a.Status == "banned" && b.Status != "banned" {
+		return false
+	}
+	if b.Status == "banned" && a.Status != "banned" {
+		return true
+	}
+
+	aVer := a.TunRTTMs > 0
+	bVer := b.TunRTTMs > 0
+	if aVer != bVer {
+		return aVer
+	}
+
+	if cfg.SelectionMode == "score" {
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		if a.TunRTTMs > 0 && b.TunRTTMs > 0 && a.TunRTTMs != b.TunRTTMs {
+			return a.TunRTTMs < b.TunRTTMs
+		}
+		return a.SpeedMbps > b.SpeedMbps
+	}
+
+	// Default "latency" mode: lowest tunnel RTT wins; bandwidth min_mbps acts as soft gate for measured nodes.
+	minMbps := cfg.SpeedTest.MinMbps
+	if minMbps > 0 && a.SpeedMbps > 0 && b.SpeedMbps > 0 {
+		aPass := a.SpeedMbps >= minMbps
+		bPass := b.SpeedMbps >= minMbps
+		if aPass != bPass {
+			return aPass
+		}
+	}
+	if aVer && bVer {
+		if math.Abs(a.TunRTTMs-b.TunRTTMs) > 0.5 {
+			return a.TunRTTMs < b.TunRTTMs
+		}
+		if a.SpeedMbps != b.SpeedMbps {
+			return a.SpeedMbps > b.SpeedMbps
+		}
+		return a.Score > b.Score
+	}
+	if a.RTTMs > 0 && b.RTTMs > 0 && a.RTTMs != b.RTTMs {
+		return a.RTTMs < b.RTTMs
+	}
+	return a.Score > b.Score
+}
+
 // ShouldMeritSwitch implements hysteresis so we don't flap between close endpoints.
 func ShouldMeritSwitch(current, candidate store.Endpoint, cfg config.ScannerConfig, lastSwitchAt, now time.Time) bool {
 	if current.Pinned {
@@ -226,18 +276,35 @@ func ShouldMeritSwitch(current, candidate store.Endpoint, cfg config.ScannerConf
 	if !lastSwitchAt.IsZero() && now.Sub(lastSwitchAt) < cooldown {
 		return false
 	}
-	if current.Score <= 0 {
-		return candidate.Score > 0
+	if cfg.SelectionMode == "score" {
+		if current.Score <= 0 {
+			return candidate.Score > 0
+		}
+		requiredRatio := 1.0 + (cfg.SwitchScoreDelta / 100.0)
+		return candidate.Score >= current.Score*requiredRatio
 	}
-	requiredRatio := 1.0 + (cfg.SwitchScoreDelta / 100.0)
-	return candidate.Score >= current.Score*requiredRatio
+	// Latency-first mode (default)
+	if candidate.TunRTTMs <= 0 {
+		return false
+	}
+	if current.TunRTTMs <= 0 {
+		return true
+	}
+	delta := cfg.SwitchLatencyDeltaMs
+	if delta <= 0 {
+		delta = 15.0
+	}
+	return (current.TunRTTMs - candidate.TunRTTMs) >= delta
 }
 
-// SelectMergedPool implements the cfnat-linux reselect merge/replace rule:
-// if the new scan's best node beats the current healthy pool's best node (or current pool is empty),
-// hot-replace the regular pool with the new top nodes; otherwise keep existing healthy nodes
-// and top up remaining slots up to poolSize from newValid.
+// SelectMergedPool implements pool merging using score ranking (kept for callers without full ScannerConfig).
 func SelectMergedPool(currentPool, newValid []store.Endpoint, poolSize int) (finalPool []store.Endpoint, replaced bool) {
+	return SelectMergedPoolWithMode(currentPool, newValid, poolSize, config.ScannerConfig{SelectionMode: "score"})
+}
+
+// SelectMergedPoolWithMode implements the cfnat-linux reselect merge/replace rule
+// ordered by SelectionMode ("latency" vs "score").
+func SelectMergedPoolWithMode(currentPool, newValid []store.Endpoint, poolSize int, cfg config.ScannerConfig) (finalPool []store.Endpoint, replaced bool) {
 	if poolSize <= 0 {
 		poolSize = 10
 	}
@@ -246,26 +313,28 @@ func SelectMergedPool(currentPool, newValid []store.Endpoint, poolSize int) (fin
 	}
 
 	var cur []store.Endpoint
-	bestCurScore := -1e9
+	var bestCur *store.Endpoint
 	for _, ep := range currentPool {
 		if !eligible(ep) {
 			continue
 		}
 		cur = append(cur, ep)
-		if ep.Score > bestCurScore {
-			bestCurScore = ep.Score
+		if bestCur == nil || CompareEndpoints(ep, *bestCur, cfg) {
+			cp := ep
+			bestCur = &cp
 		}
 	}
 
 	var cand []store.Endpoint
-	bestNewScore := -1e9
+	var bestNew *store.Endpoint
 	for _, ep := range newValid {
 		if !eligible(ep) {
 			continue
 		}
 		cand = append(cand, ep)
-		if ep.Score > bestNewScore {
-			bestNewScore = ep.Score
+		if bestNew == nil || CompareEndpoints(ep, *bestNew, cfg) {
+			cp := ep
+			bestNew = &cp
 		}
 	}
 
@@ -287,12 +356,12 @@ func SelectMergedPool(currentPool, newValid []store.Endpoint, poolSize int) (fin
 		finalPool = append(finalPool, ep)
 	}
 
-	if len(cur) == 0 || (len(cand) > 0 && bestNewScore > bestCurScore) {
+	beatsCurrent := len(cur) == 0 || (bestNew != nil && (bestCur == nil || CompareEndpoints(*bestNew, *bestCur, cfg)))
+	if beatsCurrent {
 		replaced = len(cur) > 0
 		for _, ep := range cand {
 			addUnique(ep)
 		}
-		// Keep pinned active items if pool still has room
 		for _, ep := range cur {
 			if ep.Pinned || ep.Status == "active" {
 				addUnique(ep)

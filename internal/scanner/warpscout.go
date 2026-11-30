@@ -456,6 +456,49 @@ func ProbeThroughSocks(ctx context.Context, socksAddr, traceURL string) (rttMs f
 	return rttMs, colo, exitIP, loc, nil
 }
 
+// ProbeDualStackExitThroughSocks checks both IPv4 and IPv6 egress IPs concurrently through an active WARP SOCKS5 port.
+func ProbeDualStackExitThroughSocks(ctx context.Context, socksAddr string) (ipv4, ipv6 string) {
+	if socksAddr == "" {
+		return "", ""
+	}
+	fetchOne := func(urls []string) string {
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		client := NewHTTPClient(socksAddr, "", 5*time.Second)
+		for _, u := range urls {
+			req, err := http.NewRequestWithContext(pCtx, http.MethodGet, u, nil)
+			if err != nil {
+				continue
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			b, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+			_ = resp.Body.Close()
+			if err == nil && resp.StatusCode == 200 {
+				ip := strings.TrimSpace(string(b))
+				if ip != "" && (strings.Contains(ip, ".") || strings.Contains(ip, ":")) && len(ip) < 64 {
+					return ip
+				}
+			}
+		}
+		return ""
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ipv4 = fetchOne([]string{"https://api4.ipify.org", "https://4.ipw.cn"})
+	}()
+	go func() {
+		defer wg.Done()
+		ipv6 = fetchOne([]string{"https://api6.ipify.org", "https://6.ipw.cn"})
+	}()
+	wg.Wait()
+	return ipv4, ipv6
+}
+
 // ProbeEndpointByMode probes a single endpoint according to the stage probe mode:
 // "masque_tunnel" (warpscout single-target or active SOCKS), "tls_mtls", or "tcp".
 func ProbeEndpointByMode(

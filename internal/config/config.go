@@ -42,13 +42,14 @@ type PathsConfig struct {
 
 type WarpConfig struct {
 	IPMode         string `json:"ip_mode"`          // auto | ipv4 | ipv6 | dual
+	EgressIPMode   string `json:"egress_ip_mode"`   // dual (default) | ipv4 | ipv6
 	TransportPref  string `json:"transport_pref"`   // auto | wg | masque | h3 | h2
 	DefaultSNI     string `json:"default_sni"`
 	MTU            int    `json:"mtu"`
 	WGMTU          int    `json:"wg_mtu"`
 	WGReserved     []int  `json:"wg_reserved"`
 	UDPTimeoutSec  int    `json:"udp_timeout_sec"`
-	ActiveSlots    int    `json:"active_slots"`     // 2 active + 1 staging = 10801..10803
+	ActiveSlots    int    `json:"active_slots"`     // 2..10 live pool slots + 1 staging (10801..10811)
 	BaseSlotPort   int    `json:"base_slot_port"`   // default 10801
 	ClashAPIPort   int    `json:"clash_api_port"`   // default 9090
 	ClashAPISecret string `json:"clash_api_secret"`
@@ -147,6 +148,8 @@ type ScannerConfig struct {
 	HealthLightSec            int     `json:"health_light_sec"`
 	RecoveryCooldownMin       int     `json:"recovery_cooldown_min"`
 	RecoverySuccesses         int     `json:"recovery_successes"`
+	SelectionMode             string  `json:"selection_mode"`          // latency (default) | score
+	SwitchLatencyDeltaMs      float64 `json:"switch_latency_delta_ms"` // default 15ms
 	SwitchScoreDelta          float64 `json:"switch_score_delta_pct"`
 	SwitchCooldownMin         int     `json:"switch_cooldown_min"`
 
@@ -203,13 +206,14 @@ func Default() *AppConfig {
 			},
 			Warp: WarpConfig{
 				IPMode:        "auto",
+				EgressIPMode:  "dual",
 				TransportPref: "auto",
 				DefaultSNI:    "consumer-masque.cloudflareclient.com",
 				MTU:           1280,
 				WGMTU:         1280,
 				WGReserved:    []int{},
 				UDPTimeoutSec: 120,
-				ActiveSlots:   2,
+				ActiveSlots:   5,
 				BaseSlotPort:  10801,
 				ClashAPIPort:  9090,
 				TunnelMode:    "socks",
@@ -224,7 +228,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 2,
+		SchemaVersion: 3,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -267,8 +271,10 @@ func defaultScannerConfig() ScannerConfig {
 		HealthLightSec:            180,
 		RecoveryCooldownMin:       5,
 		RecoverySuccesses:         2,
+		SelectionMode:             "latency",
+		SwitchLatencyDeltaMs:      15,
 		SwitchScoreDelta:          15,
-		SwitchCooldownMin:         10,
+		SwitchCooldownMin:         3,
 
 		ScoreWeights: ScoreWeightsConfig{
 			Bandwidth: 60,
@@ -368,6 +374,11 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Warp.IPMode == "" {
 		c.Warp.IPMode = "auto"
 	}
+	switch c.Warp.EgressIPMode {
+	case "dual", "ipv4", "ipv6":
+	default:
+		c.Warp.EgressIPMode = "dual"
+	}
 	if c.Warp.TransportPref == "" {
 		c.Warp.TransportPref = "auto"
 	}
@@ -386,8 +397,8 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Warp.UDPTimeoutSec <= 0 {
 		c.Warp.UDPTimeoutSec = 120
 	}
-	if c.Warp.ActiveSlots < 1 {
-		c.Warp.ActiveSlots = 2
+	if c.Warp.ActiveSlots <= 0 {
+		c.Warp.ActiveSlots = 5
 	}
 	if c.Warp.BaseSlotPort <= 0 {
 		c.Warp.BaseSlotPort = 10801
@@ -438,6 +449,38 @@ func (c *AppConfig) EnsureDefaults() {
 			sc.PostPoolSpeedTest.MinMbps = sc.MinSpeedMbps
 		}
 		sc.SchemaVersion = 2
+	}
+	// Migrate v1.2.x -> v1.3.0 (SchemaVersion < 3): latency-first + multi-slot live pool + dual-stack egress
+	if sc.SchemaVersion < 3 {
+		if sc.SelectionMode == "" {
+			sc.SelectionMode = "latency"
+		}
+		if sc.SwitchLatencyDeltaMs <= 0 {
+			sc.SwitchLatencyDeltaMs = 15
+		}
+		if sc.SwitchCooldownMin == 0 || sc.SwitchCooldownMin == 10 {
+			sc.SwitchCooldownMin = 3
+		}
+		if c.Warp.EgressIPMode == "" {
+			c.Warp.EgressIPMode = "dual"
+		}
+		if c.Warp.ActiveSlots <= 2 {
+			c.Warp.ActiveSlots = 5
+		}
+		sc.SchemaVersion = 3
+	}
+	if c.Warp.ActiveSlots < 2 {
+		c.Warp.ActiveSlots = 2
+	} else if c.Warp.ActiveSlots > 10 {
+		c.Warp.ActiveSlots = 10
+	}
+	switch sc.SelectionMode {
+	case "latency", "score":
+	default:
+		sc.SelectionMode = "latency"
+	}
+	if sc.SwitchLatencyDeltaMs <= 0 {
+		sc.SwitchLatencyDeltaMs = 15
 	}
 
 	if sc.MaxCandidates <= 0 {

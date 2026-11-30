@@ -160,7 +160,8 @@ func formatCIDRAddr(addr, suffix string) string {
 
 // BuildWGSlotConfig constructs a minimal sing-box v1.14+ configuration that bridges
 // a local SOCKS5 port (127.0.0.1:<slotPort>) directly into a userspace WireGuard WARP endpoint.
-func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu int, reservedOverride []int) map[string]any {
+// It runs purely in userspace (system=false, loopback SOCKS5 only) so host/Tailscale interfaces and routes are untouched.
+func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu int, reservedOverride []int, egressMode string) map[string]any {
 	acc.normalizeDefaults()
 	if mtu <= 0 {
 		mtu = 1280
@@ -170,22 +171,63 @@ func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu
 		port = 2408
 	}
 
+	v4Addr := formatCIDRAddr(acc.IPv4, "/32")
+	v6Addr := formatCIDRAddr(acc.IPv6, "/128")
+
 	var addrs []string
-	if v4 := formatCIDRAddr(acc.IPv4, "/32"); v4 != "" {
-		addrs = append(addrs, v4)
-	}
-	if v6 := formatCIDRAddr(acc.IPv6, "/128"); v6 != "" {
-		addrs = append(addrs, v6)
-	}
-	if len(addrs) == 0 {
-		addrs = []string{"172.16.0.2/32"}
+	var allowedIPs []string
+	var dnsServers []any
+	var dnsStrategy string
+	dnsFinal := "dns-wg"
+
+	switch egressMode {
+	case "ipv4":
+		if v4Addr != "" {
+			addrs = []string{v4Addr}
+		} else {
+			addrs = []string{"172.16.0.2/32"}
+		}
+		allowedIPs = []string{"0.0.0.0/0"}
+		dnsStrategy = "ipv4_only"
+		dnsServers = []any{
+			map[string]any{"type": "udp", "tag": "dns-wg", "server": "1.1.1.1", "detour": "wg-out"},
+		}
+	case "ipv6":
+		if v6Addr != "" {
+			addrs = []string{v6Addr}
+		} else if v4Addr != "" {
+			addrs = []string{v4Addr}
+		} else {
+			addrs = []string{"172.16.0.2/32"}
+		}
+		allowedIPs = []string{"::/0"}
+		dnsStrategy = "ipv6_only"
+		dnsFinal = "dns-wg-v6"
+		dnsServers = []any{
+			map[string]any{"type": "udp", "tag": "dns-wg-v6", "server": "2606:4700:4700::1111", "detour": "wg-out"},
+		}
+	default: // dual (default): enable both IPv4 & IPv6 inside WG tunnel
+		if v4Addr != "" {
+			addrs = append(addrs, v4Addr)
+		}
+		if v6Addr != "" {
+			addrs = append(addrs, v6Addr)
+		}
+		if len(addrs) == 0 {
+			addrs = []string{"172.16.0.2/32"}
+		}
+		allowedIPs = []string{"0.0.0.0/0", "::/0"}
+		dnsServers = []any{
+			map[string]any{"type": "udp", "tag": "dns-wg", "server": "1.1.1.1", "detour": "wg-out"},
+			map[string]any{"type": "udp", "tag": "dns-wg-v6", "server": "2606:4700:4700::1111", "detour": "wg-out"},
+		}
 	}
 
 	peer := map[string]any{
 		"address":                     strings.Trim(ep.IP, "[]"),
 		"port":                        port,
 		"public_key":                  acc.PeerPublicKey,
-		"allowed_ips":                 []string{"0.0.0.0/0", "::/0"},
+		"allowed_ips":                 allowedIPs,
 		"persistent_keepalive_interval": 25,
 	}
 	if len(reservedOverride) == 3 {
@@ -194,21 +236,19 @@ func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu
 		peer["reserved"] = acc.Reserved
 	}
 
+	dnsCfg := map[string]any{
+		"servers": dnsServers,
+		"final":   dnsFinal,
+	}
+	if dnsStrategy != "" {
+		dnsCfg["strategy"] = dnsStrategy
+	}
+
 	return map[string]any{
 		"log": map[string]any{
 			"level": "warn",
 		},
-		"dns": map[string]any{
-			"servers": []any{
-				map[string]any{
-					"type":   "udp",
-					"tag":    "dns-wg",
-					"server": "1.1.1.1",
-					"detour": "wg-out",
-				},
-			},
-			"final": "dns-wg",
-		},
+		"dns": dnsCfg,
 		"inbounds": []any{
 			map[string]any{
 				"type":        "socks",
@@ -229,7 +269,7 @@ func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu
 			},
 		},
 		"route": map[string]any{
-			"default_domain_resolver": "dns-wg",
+			"default_domain_resolver": dnsFinal,
 			"final":                   "wg-out",
 		},
 	}

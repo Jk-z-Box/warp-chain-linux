@@ -43,13 +43,18 @@ const (
 	SlotUnhealthy SlotState = "unhealthy"
 )
 
+const (
+	MaxPoolSlots     = 10
+	StagingSlotIndex = 11
+)
+
 type SlotInfo struct {
-	Index      int             `json:"index"` // 1..3
-	Tag        string          `json:"tag"`   // warp-slot-1..3
-	Port       int             `json:"port"`  // 10801..10803
+	Index      int             `json:"index"` // 1..10 (pool), 11 (staging)
+	Tag        string          `json:"tag"`   // warp-slot-1..11
+	Port       int             `json:"port"`  // 10801..10811
 	Engine     string          `json:"engine"` // usque | sing-box-wg
 	State      SlotState       `json:"state"`
-	Role       string          `json:"role"` // primary | standby | idle
+	Role       string          `json:"role"` // primary | pool | standby | staging | idle
 	Endpoint   *store.Endpoint `json:"endpoint,omitempty"`
 	PID        int             `json:"pid"`
 	StartedAt  int64           `json:"started_at"`
@@ -69,8 +74,8 @@ type Manager struct {
 	cfg     *config.AppConfig
 	bus     *logbus.Bus
 	slots   map[int]*managedSlot
-	primary int // 1..3, 0 if none
-	standby int // 1..3, 0 if none
+	primary int // 1..10, 0 if none
+	standby int // 1..10, 0 if none
 }
 
 func NewManager(cfg *config.AppConfig, bus *logbus.Bus) *Manager {
@@ -79,8 +84,8 @@ func NewManager(cfg *config.AppConfig, bus *logbus.Bus) *Manager {
 	if base <= 0 {
 		base = 10801
 	}
-	slots := make(map[int]*managedSlot, 3)
-	for i := 1; i <= 3; i++ {
+	slots := make(map[int]*managedSlot, StagingSlotIndex)
+	for i := 1; i <= StagingSlotIndex; i++ {
 		slots[i] = &managedSlot{
 			info: SlotInfo{
 				Index:      i,
@@ -97,6 +102,17 @@ func NewManager(cfg *config.AppConfig, bus *logbus.Bus) *Manager {
 		bus:   bus,
 		slots: slots,
 	}
+}
+
+func (m *Manager) ActiveSlotCount() int {
+	n := m.cfg.Snapshot().Warp.ActiveSlots
+	if n < 2 {
+		return 5
+	}
+	if n > MaxPoolSlots {
+		return MaxPoolSlots
+	}
+	return n
 }
 
 func (m *Manager) HasAccount() bool {
@@ -172,16 +188,33 @@ func (m *Manager) Register(ctx context.Context, jwt, deviceName string) (*Accoun
 }
 
 func (m *Manager) Slots() []SlotInfo {
+	n := m.ActiveSlotCount()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]SlotInfo, 0, 3)
-	for i := 1; i <= 3; i++ {
+	out := make([]SlotInfo, 0, n)
+	for i := 1; i <= n; i++ {
 		s := m.slots[i].info
 		if s.Endpoint != nil {
 			epCopy := *s.Endpoint
 			s.Endpoint = &epCopy
 		}
 		out = append(out, s)
+	}
+	return out
+}
+
+func (m *Manager) ReadyPoolSlots() []SlotInfo {
+	n := m.ActiveSlotCount()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []SlotInfo
+	for i := 1; i <= n; i++ {
+		s := m.slots[i].info
+		if s.State == SlotReady && s.Endpoint != nil {
+			epCopy := *s.Endpoint
+			s.Endpoint = &epCopy
+			out = append(out, s)
+		}
 	}
 	return out
 }
@@ -209,7 +242,7 @@ func (m *Manager) ActiveSOCKSAddr() string {
 			return fmt.Sprintf("127.0.0.1:%d", sl.info.Port)
 		}
 	}
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= MaxPoolSlots; i++ {
 		if m.slots[i].info.State == SlotReady {
 			return fmt.Sprintf("127.0.0.1:%d", m.slots[i].info.Port)
 		}
@@ -217,23 +250,119 @@ func (m *Manager) ActiveSOCKSAddr() string {
 	return ""
 }
 
-func (m *Manager) pickFreeSlotLocked() int {
-	for i := 1; i <= 3; i++ {
+func (m *Manager) pickFreeSlotLocked(limit int) int {
+	if limit < 2 || limit > MaxPoolSlots {
+		limit = MaxPoolSlots
+	}
+	for i := 1; i <= limit; i++ {
 		if i != m.primary && i != m.standby && m.slots[i].info.State == SlotStopped {
 			return i
 		}
 	}
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= limit; i++ {
+		if i != m.primary && i != m.standby && m.slots[i].info.State != SlotReady {
+			return i
+		}
+	}
+	for i := 1; i <= limit; i++ {
 		if i != m.primary && i != m.standby {
 			return i
 		}
 	}
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= limit; i++ {
 		if i != m.primary {
 			return i
 		}
 	}
 	return 1
+}
+
+func (m *Manager) PickFreePoolSlot(preferredReplaceIdx int) int {
+	limit := m.ActiveSlotCount()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := 1; i <= limit; i++ {
+		if i != m.primary && m.slots[i].info.State == SlotStopped {
+			return i
+		}
+	}
+	for i := 1; i <= limit; i++ {
+		if i != m.primary && m.slots[i].info.State != SlotReady {
+			return i
+		}
+	}
+	if preferredReplaceIdx >= 1 && preferredReplaceIdx <= limit && preferredReplaceIdx != m.primary {
+		return preferredReplaceIdx
+	}
+	for i := limit; i >= 1; i-- {
+		if i != m.primary {
+			return i
+		}
+	}
+	return 1
+}
+
+func (m *Manager) DemoteExcessPoolSlots() {
+	limit := m.ActiveSlotCount()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := limit + 1; i <= MaxPoolSlots; i++ {
+		if m.slots[i].info.State != SlotStopped && i != m.primary {
+			m.stopSlotLocked(i)
+		}
+	}
+}
+
+func (m *Manager) SlotForEndpoint(ep store.Endpoint) *SlotInfo {
+	idx, _, _ := m.findReadySlot(ep)
+	if idx == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.slots[idx].info
+	if s.Endpoint != nil {
+		epCopy := *s.Endpoint
+		s.Endpoint = &epCopy
+	}
+	return &s
+}
+
+// SwitchPrimarySlot switches sing-box's warp-transport selector to an already-ready pool slot in 0ms,
+// demoting the previous primary slot to "pool" without killing it.
+func (m *Manager) SwitchPrimarySlot(ctx context.Context, slotIdx int, switchFn func(ctx context.Context, slotTag string) error) (*SlotInfo, error) {
+	m.mu.Lock()
+	sl, ok := m.slots[slotIdx]
+	if !ok || slotIdx > MaxPoolSlots || sl.info.State != SlotReady || sl.info.Endpoint == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("slot %d is not ready for primary switch", slotIdx)
+	}
+	tag := sl.info.Tag
+	m.mu.Unlock()
+
+	if switchFn != nil {
+		if err := switchFn(ctx, tag); err != nil {
+			return nil, err
+		}
+	}
+
+	m.mu.Lock()
+	oldPrimary := m.primary
+	if oldPrimary != 0 && oldPrimary != slotIdx && m.slots[oldPrimary].info.State == SlotReady {
+		m.slots[oldPrimary].info.Role = "pool"
+	}
+	m.slots[slotIdx].info.Role = "primary"
+	m.primary = slotIdx
+	if m.standby == slotIdx {
+		m.standby = 0
+	}
+	infoCopy := m.slots[slotIdx].info
+	if infoCopy.Endpoint != nil {
+		epCopy := *infoCopy.Endpoint
+		infoCopy.Endpoint = &epCopy
+	}
+	m.mu.Unlock()
+	return &infoCopy, nil
 }
 
 // StartSlot writes a slot-specific config and launches either sing-box WireGuard (for wg)
@@ -290,7 +419,7 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 		if mtu <= 0 {
 			mtu = 1280
 		}
-		doc := BuildWGSlotConfig(sl.info.Port, ep, *wgAcc, mtu, snap.Warp.WGReserved)
+		doc := BuildWGSlotConfig(sl.info.Port, ep, *wgAcc, mtu, snap.Warp.WGReserved, snap.Warp.EgressIPMode)
 		cfgBytes, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
 			m.mu.Unlock()
@@ -355,8 +484,15 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 			"-m", strconv.Itoa(mtu),
 			"-d", "1.1.1.1",
 			"-d", "1.0.0.1",
+			"-d", "2606:4700:4700::1111",
 			"--always-reconnect",
 			"--udp-timeout", fmt.Sprintf("%ds", udpTimeout),
+		}
+		switch snap.Warp.EgressIPMode {
+		case "ipv4":
+			args = append(args, "--no-tunnel-ipv6")
+		case "ipv6":
+			args = append(args, "--no-tunnel-ipv4")
 		}
 		if ep.Transport == "h2" {
 			args = append(args, "--http2")
@@ -505,7 +641,7 @@ func (m *Manager) stopSlotLocked(slotIdx int) {
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= StagingSlotIndex; i++ {
 		m.stopSlotLocked(i)
 	}
 }
@@ -539,8 +675,9 @@ func (m *Manager) DrainSlot(slotIdx int, grace time.Duration) {
 	}()
 }
 
-// ActivateEndpoint performs a Blue-Green switch: starts candidate in a free slot, probes it,
-// switches sing-box selector atomically, and drains the previous primary slot.
+// ActivateEndpoint performs a Blue-Green switch: uses an existing ready slot if available,
+// otherwise starts candidate in a pool slot, probes it, switches sing-box selector atomically,
+// and demotes the previous primary slot to "pool" so N live slots remain warm.
 func (m *Manager) ActivateEndpoint(
 	ctx context.Context,
 	ep store.Endpoint,
@@ -556,20 +693,23 @@ func (m *Manager) ActivateEndpoint(
 			}
 			m.mu.Lock()
 			oldPrimary := m.primary
-			if oldPrimary != 0 && oldPrimary != existingIdx {
-				m.slots[oldPrimary].info.Role = "standby"
-				m.standby = oldPrimary
+			if oldPrimary != 0 && oldPrimary != existingIdx && m.slots[oldPrimary].info.State == SlotReady {
+				m.slots[oldPrimary].info.Role = "pool"
 			}
 			m.slots[existingIdx].info.Role = "primary"
 			m.primary = existingIdx
+			if m.standby == existingIdx {
+				m.standby = 0
+			}
 			infoCopy := m.slots[existingIdx].info
 			m.mu.Unlock()
 			return &infoCopy, nil
 		}
 	}
 
+	limit := m.ActiveSlotCount()
 	m.mu.Lock()
-	newSlot := m.pickFreeSlotLocked()
+	newSlot := m.pickFreeSlotLocked(limit)
 	oldPrimary := m.primary
 	m.mu.Unlock()
 
@@ -596,19 +736,46 @@ func (m *Manager) ActivateEndpoint(
 	m.mu.Lock()
 	m.slots[newSlot].info.Role = "primary"
 	m.primary = newSlot
+	if oldPrimary != 0 && oldPrimary != newSlot && m.slots[oldPrimary].info.State == SlotReady {
+		m.slots[oldPrimary].info.Role = "pool"
+	}
 	infoCopy := m.slots[newSlot].info
 	m.mu.Unlock()
-
-	if oldPrimary != 0 && oldPrimary != newSlot {
-		m.DrainSlot(oldPrimary, 30*time.Second)
-	}
 	return &infoCopy, nil
+}
+
+// RestartAllLiveSlots stops and restarts all currently running pool slots with updated egress/MTU config.
+func (m *Manager) RestartAllLiveSlots(ctx context.Context) error {
+	type snapshotSlot struct {
+		idx  int
+		ep   store.Endpoint
+		role string
+	}
+	m.mu.Lock()
+	var list []snapshotSlot
+	for i := 1; i <= MaxPoolSlots; i++ {
+		sl := m.slots[i]
+		if sl.info.State == SlotReady && sl.info.Endpoint != nil {
+			list = append(list, snapshotSlot{idx: i, ep: *sl.info.Endpoint, role: sl.info.Role})
+		}
+	}
+	m.mu.Unlock()
+
+	for _, item := range list {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := m.StartSlot(ctx, item.idx, item.ep, item.role); err != nil {
+			m.bus.Warnf("usque", "Failed restarting slot %d (%s:%d): %v", item.idx, item.ep.IP, item.ep.Port, err)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) findReadySlot(ep store.Endpoint) (int, string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= MaxPoolSlots; i++ {
 		sl := m.slots[i]
 		if sl.info.State == SlotReady && sl.info.Endpoint != nil &&
 			sl.info.Endpoint.IP == ep.IP && sl.info.Endpoint.Port == ep.Port &&
@@ -619,29 +786,22 @@ func (m *Manager) findReadySlot(ep store.Endpoint) (int, string, string) {
 	return 0, "", ""
 }
 
-// EnsureStandby starts a standby usque slot on a free slot index.
+// EnsureStandby starts a standby slot on a free pool slot index.
 func (m *Manager) EnsureStandby(ctx context.Context, ep store.Endpoint) (*SlotInfo, error) {
+	limit := m.ActiveSlotCount()
 	m.mu.Lock()
-	// Avoid duplicating primary
-	if m.primary != 0 && m.slots[m.primary].info.Endpoint != nil {
-		p := m.slots[m.primary].info.Endpoint
-		if p.IP == ep.IP && p.Port == ep.Port && p.Transport == ep.Transport {
-			m.mu.Unlock()
-			return nil, nil
+	// Avoid duplicating an already-running pool slot
+	for i := 1; i <= limit; i++ {
+		if m.slots[i].info.State == SlotReady && m.slots[i].info.Endpoint != nil {
+			p := m.slots[i].info.Endpoint
+			if p.IP == ep.IP && p.Port == ep.Port && p.Transport == ep.Transport {
+				infoCopy := m.slots[i].info
+				m.mu.Unlock()
+				return &infoCopy, nil
+			}
 		}
 	}
-	if m.standby != 0 && m.slots[m.standby].info.State == SlotReady && m.slots[m.standby].info.Endpoint != nil {
-		sb := m.slots[m.standby].info.Endpoint
-		if sb.IP == ep.IP && sb.Port == ep.Port && sb.Transport == ep.Transport {
-			infoCopy := m.slots[m.standby].info
-			m.mu.Unlock()
-			return &infoCopy, nil
-		}
-	}
-	target := m.standby
-	if target == 0 || target == m.primary {
-		target = m.pickFreeSlotLocked()
-	}
+	target := m.pickFreeSlotLocked(limit)
 	m.mu.Unlock()
-	return m.StartSlot(ctx, target, ep, "standby")
+	return m.StartSlot(ctx, target, ep, "pool")
 }

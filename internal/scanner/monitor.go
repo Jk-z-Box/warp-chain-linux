@@ -60,6 +60,8 @@ type RuntimeState struct {
 	WARPRegistered bool             `json:"warp_registered"`
 	WGRegistered   bool             `json:"wg_registered"`
 	ExitIP         string           `json:"exit_ip"`
+	ExitIPv4       string           `json:"exit_ipv4"`
+	ExitIPv6       string           `json:"exit_ipv6"`
 	ExitCountry    string           `json:"exit_country"`
 	Colo           string           `json:"colo"`
 }
@@ -68,6 +70,7 @@ type Monitor struct {
 	mu           sync.Mutex
 	stagingMu    sync.Mutex
 	postSpeedMu  sync.Mutex
+	reconcileMu  sync.Mutex
 	cfg          *config.AppConfig
 	store        *store.Store
 	usque        *usque.Manager
@@ -80,6 +83,8 @@ type Monitor struct {
 	scanCancel   context.CancelFunc
 	lastSwitchAt time.Time
 	exitIP       string
+	exitIPv4     string
+	exitIPv6     string
 	exitCountry  string
 	colo         string
 	cancel       context.CancelFunc
@@ -93,6 +98,7 @@ type Monitor struct {
 	lastRecoveryAt    time.Time
 	lastBlacklistAt   time.Time
 	lastStackCheckAt  time.Time
+	lastExitProbeAt   time.Time
 
 	evMu   sync.Mutex
 	evSubs map[chan map[string]any]struct{}
@@ -255,6 +261,9 @@ func (m *Monitor) Stop() {
 }
 
 func (m *Monitor) loop(ctx context.Context) {
+	if pruned, err := m.store.PruneStaleEndpoints(400); err == nil && pruned > 0 {
+		m.bus.Infof("scanner", "Pruned %d stale unverified candidate rows from database", pruned)
+	}
 	m.reconcileListsWithStore(ctx)
 	if m.usque.HasAnyAccount() {
 		if err := m.BootstrapInitialTunnel(ctx); err != nil {
@@ -368,8 +377,11 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 		return fmt.Errorf("no compatible endpoints for host IP stack / transport_pref / registered accounts")
 	}
 
+	sort.Slice(filtered, func(i, j int) bool {
+		return CompareEndpoints(filtered[i], filtered[j], snap.Scanner)
+	})
+
 	var primary *store.Endpoint
-	var standby *store.Endpoint
 	for i := range filtered {
 		ep := filtered[i]
 		if primary == nil && (ep.InPool || ep.TunRTTMs > 0 ||
@@ -396,8 +408,6 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 			}
 			tried++
 			if _, err2 := m.ActivateEndpoint(ctx, filtered[i], "Initial startup fallback"); err2 == nil {
-				cp := filtered[i]
-				primary = &cp
 				err = nil
 				break
 			}
@@ -410,20 +420,11 @@ func (m *Monitor) BootstrapInitialTunnel(ctx context.Context) error {
 		}
 	}
 
-	for i := range filtered {
-		ep := filtered[i]
-		if ep.ID != primary.ID && ep.Transport != primary.Transport && (ep.TunRTTMs > 0 || (ep.Transport == "h3" && ep.Port == 443) || (ep.Transport == "wg" && ep.Port == 2408)) {
-			cp := ep
-			standby = &cp
-			break
-		}
-	}
-	if standby != nil {
-		if _, err := m.usque.EnsureStandby(ctx, *standby); err == nil {
-			standby.Status = "standby"
-			_ = m.store.SaveEndpointMetrics(standby)
-		}
-	}
+	go func() {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer rCancel()
+		m.ReconcilePoolSlots(rCtx)
+	}()
 	return nil
 }
 
@@ -507,7 +508,29 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 	m.mu.Unlock()
 
 	m.bus.Infof("scanner", "Activated WARP endpoint %s [colo=%s, rtt=%.1fms, reason=%s]", newLabel, probedColo, probedRTT, reason)
+	m.syncDBSlotStatuses()
 	m.PersistState()
+
+	go func(socks string) {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer pCancel()
+		v4, v6 := ProbeDualStackExitThroughSocks(pCtx, socks)
+		if v4 != "" || v6 != "" {
+			m.mu.Lock()
+			if v4 != "" {
+				m.exitIPv4 = v4
+				if m.exitIP == "" {
+					m.exitIP = v4
+				}
+			}
+			if v6 != "" {
+				m.exitIPv6 = v6
+			}
+			m.lastExitProbeAt = time.Now()
+			m.mu.Unlock()
+			m.PersistState()
+		}
+	}(fmt.Sprintf("127.0.0.1:%d", info.Port))
 
 	if ep.SpeedMbps == 0 {
 		go func(target store.Endpoint) {
@@ -548,116 +571,390 @@ func (m *Monitor) MeasureActiveSpeed(ctx context.Context) (float64, error) {
 	return mbps, nil
 }
 
-// runLatencyMonitorCycle checks active primary latency and checks merit switch inside the healthy pool.
+func (m *Monitor) refreshDualStackExit(ctx context.Context) {
+	p := m.usque.PrimaryInfo()
+	if p == nil || p.State != usque.SlotReady {
+		return
+	}
+	v4, v6 := ProbeDualStackExitThroughSocks(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port))
+	m.mu.Lock()
+	if v4 != "" {
+		m.exitIPv4 = v4
+	}
+	if v6 != "" {
+		m.exitIPv6 = v6
+	}
+	m.lastExitProbeAt = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *Monitor) syncDBSlotStatuses() {
+	var primaryID int64
+	var poolIDs []int64
+	for _, sl := range m.usque.ReadyPoolSlots() {
+		if sl.Endpoint == nil || sl.Endpoint.ID <= 0 {
+			continue
+		}
+		if sl.Role == "primary" {
+			primaryID = sl.Endpoint.ID
+		} else {
+			poolIDs = append(poolIDs, sl.Endpoint.ID)
+		}
+	}
+	_ = m.store.ClearStaleSlotStatuses(primaryID, poolIDs)
+}
+
+func (m *Monitor) switchSingboxSlot(ctx context.Context, slotTag string) error {
+	if m.singbox.Status().Running {
+		return m.singbox.Clash().SwitchSelector(ctx, "warp-transport", slotTag)
+	}
+	return m.singbox.GenerateAndApply(ctx, slotTag)
+}
+
+// ReconcilePoolSlots maintains ActiveSlotCount() (2..10, default 5) simultaneous live WARP tunnel
+// slots backed by the top-ranked healthy endpoints (cfnat-linux style) and keeps the #1 best slot active.
+func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
+	if !m.usque.HasAnyAccount() {
+		return
+	}
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	snap := m.cfg.Snapshot()
+	slotCount := m.usque.ActiveSlotCount()
+
+	poolEps, _ := m.store.ListPoolEndpoints()
+	var eligible []store.Endpoint
+	seen := make(map[string]bool)
+	addEligible := func(ep store.Endpoint) bool {
+		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" || ep.Status == "banned" {
+			return false
+		}
+		if !IsValidEndpoint(epAddrOrZero(ep.IP), ep.Transport) || !MatchesColoFilter(ep.Colo, snap.Scanner.Colos, snap.Scanner.ExcludeColos) {
+			return false
+		}
+		k := endpointKey(ep)
+		if seen[k] {
+			return false
+		}
+		seen[k] = true
+		eligible = append(eligible, ep)
+		return true
+	}
+
+	for _, ep := range poolEps {
+		addEligible(ep)
+	}
+
+	// If healthy pool has fewer than N live slots, supplement from top verified DB endpoints and promote them into pool.
+	if len(eligible) < slotCount {
+		verifiedEps, _ := m.store.ListEndpoints("verified", transportQueryFilter(snap.Warp.TransportPref), slotCount*5)
+		for _, ep := range verifiedEps {
+			if len(eligible) >= slotCount {
+				break
+			}
+			if ep.PoolRole == "exempt" {
+				continue
+			}
+			if addEligible(ep) && !ep.InPool {
+				ep.InPool = true
+				ep.PoolRole = "pool"
+				_ = m.store.SetEndpointPoolState(ep.ID, true, "pool")
+			}
+		}
+	}
+
+	if len(eligible) == 0 {
+		return
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		return CompareEndpoints(eligible[i], eligible[j], snap.Scanner)
+	})
+	if len(eligible) > slotCount {
+		eligible = eligible[:slotCount]
+	}
+
+	targetKeys := make(map[string]store.Endpoint, len(eligible))
+	for _, ep := range eligible {
+		targetKeys[endpointKey(ep)] = ep
+	}
+
+	// Stop pool slots that are no longer compatible or outside top-N targets (preserving primary if another isn't ready yet)
+	ready := m.usque.ReadyPoolSlots()
+	readyByKey := make(map[string]usque.SlotInfo, len(ready))
+	for _, sl := range ready {
+		if sl.Endpoint == nil {
+			continue
+		}
+		k := endpointKey(*sl.Endpoint)
+		if _, wanted := targetKeys[k]; wanted && m.allowsEndpoint(*sl.Endpoint, snap) {
+			readyByKey[k] = sl
+			continue
+		}
+		if sl.Role != "primary" || len(ready) > 1 {
+			m.usque.StopSlot(sl.Index)
+		}
+	}
+	m.usque.DemoteExcessPoolSlots()
+
+	// Start missing top-N endpoints into free pool slots
+	for _, target := range eligible {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, alreadyRunning := readyByKey[endpointKey(target)]; alreadyRunning {
+			continue
+		}
+		idx := m.usque.PickFreePoolSlot(0)
+		sCtx, sCancel := context.WithTimeout(ctx, 12*time.Second)
+		slInfo, err := m.usque.StartSlot(sCtx, idx, target, "pool")
+		sCancel()
+		if err == nil && slInfo != nil {
+			readyByKey[endpointKey(target)] = *slInfo
+		} else if err != nil {
+			m.bus.Warnf("scanner", "Pool slot %d failed starting %s:%d (%s): %v", idx, target.IP, target.Port, target.Transport, err)
+		}
+	}
+
+	// Promote best healthy ready slot according to CompareEndpoints / ShouldMeritSwitch
+	readyNow := m.usque.ReadyPoolSlots()
+	if len(readyNow) > 0 {
+		type rankedSlot struct {
+			slot usque.SlotInfo
+			ep   store.Endpoint
+		}
+		var ranked []rankedSlot
+		for _, sl := range readyNow {
+			if sl.Endpoint == nil || !m.allowsEndpoint(*sl.Endpoint, snap) {
+				continue
+			}
+			ep := *sl.Endpoint
+			if fresh, err := m.store.GetEndpoint(ep.ID); err == nil {
+				ep = *fresh
+			}
+			ranked = append(ranked, rankedSlot{slot: sl, ep: ep})
+		}
+		if len(ranked) > 0 {
+			sort.Slice(ranked, func(i, j int) bool {
+				return CompareEndpoints(ranked[i].ep, ranked[j].ep, snap.Scanner)
+			})
+			best := ranked[0]
+			curPrimary := m.usque.PrimaryInfo()
+			shouldSwitch := curPrimary == nil || curPrimary.Endpoint == nil || !m.allowsEndpoint(*curPrimary.Endpoint, snap)
+			if !shouldSwitch && curPrimary.Index != best.slot.Index {
+				curEP := *curPrimary.Endpoint
+				if fresh, err := m.store.GetEndpoint(curEP.ID); err == nil {
+					curEP = *fresh
+				}
+				m.mu.Lock()
+				lastSw := m.lastSwitchAt
+				m.mu.Unlock()
+				shouldSwitch = ShouldMeritSwitch(curEP, best.ep, snap.Scanner, lastSw, time.Now())
+			}
+			if shouldSwitch {
+				oldLabel := ""
+				if curPrimary != nil && curPrimary.Endpoint != nil {
+					oldLabel = fmt.Sprintf("%s:%d (%s)", curPrimary.Endpoint.IP, curPrimary.Endpoint.Port, curPrimary.Endpoint.Transport)
+				}
+				if _, err := m.usque.SwitchPrimarySlot(ctx, best.slot.Index, m.switchSingboxSlot); err == nil {
+					newLabel := fmt.Sprintf("%s:%d (%s)", best.ep.IP, best.ep.Port, best.ep.Transport)
+					reason := fmt.Sprintf("Multi-slot best (%s mode, RTT=%.1fms)", snap.Scanner.SelectionMode, best.ep.TunRTTMs)
+					_ = m.store.RecordSwitchEvent(oldLabel, newLabel, reason)
+					m.emitEvent(map[string]any{"type": "switch_event", "from": oldLabel, "to": newLabel, "reason": reason})
+					m.mu.Lock()
+					m.lastSwitchAt = time.Now()
+					m.mu.Unlock()
+					m.bus.Infof("scanner", "Live pool switched primary -> %s [slot=%s, RTT=%.1fms]", newLabel, best.slot.Tag, best.ep.TunRTTMs)
+					m.refreshDualStackExit(ctx)
+				}
+			}
+		}
+	}
+
+	m.syncDBSlotStatuses()
+	m.PersistState()
+}
+
+// runLatencyMonitorCycle probes all running pool slots (1..N) in parallel via their local SOCKS5 ports,
+// updates live latencies & dual-stack exit IPs, evicts failing slots, and 0ms-switches primary to the lowest-latency slot.
 func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 	snap := m.cfg.Snapshot()
 	now := time.Now()
 
-	primary := m.usque.PrimaryInfo()
-	if primary != nil && primary.Endpoint != nil {
-		socksAddr := fmt.Sprintf("127.0.0.1:%d", primary.Port)
-		rtt, colo, ip, loc, err := ProbeThroughSocks(ctx, socksAddr, snap.Scanner.CheckURL)
-		ep, dbErr := m.store.GetEndpoint(primary.Endpoint.ID)
-		if dbErr != nil {
-			ep = primary.Endpoint
+	readySlots := m.usque.ReadyPoolSlots()
+	if len(readySlots) == 0 {
+		return
+	}
+
+	type probeOut struct {
+		slot    usque.SlotInfo
+		ep      *store.Endpoint
+		ok      bool
+		rtt     float64
+		colo    string
+		exitIP  string
+		loc     string
+		err     error
+		evicted bool
+	}
+	results := make([]probeOut, len(readySlots))
+	var wg sync.WaitGroup
+	for idx, sl := range readySlots {
+		if sl.Endpoint == nil {
+			continue
 		}
-		if err == nil {
-			ApplyHealthCheckResult(ep, true, rtt, 0, snap.Scanner, now)
-			if colo != "" {
-				ep.Colo = colo
+		wg.Add(1)
+		go func(i int, slot usque.SlotInfo) {
+			defer wg.Done()
+			socksAddr := fmt.Sprintf("127.0.0.1:%d", slot.Port)
+			rtt, colo, ip, loc, err := ProbeThroughSocks(ctx, socksAddr, snap.Scanner.CheckURL)
+			ep, dbErr := m.store.GetEndpoint(slot.Endpoint.ID)
+			if dbErr != nil {
+				cp := *slot.Endpoint
+				ep = &cp
 			}
-			if loc != "" {
-				ep.SeenAs = loc
-			}
-			ep.Status = "active"
-			if m.allowsEndpoint(*ep, snap) {
-				ep.InPool = true
-				if ep.PoolRole == "" {
-					ep.PoolRole = "pool"
+			if err == nil {
+				ApplyHealthCheckResult(ep, true, rtt, 0, snap.Scanner, now)
+				if colo != "" {
+					ep.Colo = colo
 				}
+				if loc != "" {
+					ep.SeenAs = loc
+				}
+				if m.allowsEndpoint(*ep, snap) {
+					ep.InPool = true
+					if ep.PoolRole == "" {
+						ep.PoolRole = "pool"
+					}
+				} else {
+					ep.InPool = false
+					ep.PoolRole = ""
+				}
+				if slot.Role == "primary" {
+					ep.Status = "active"
+				} else {
+					ep.Status = "standby"
+				}
+				ep.Score = ComputeScore(*ep, snap.Scanner, snap.Warp)
+				_ = m.store.SaveEndpointMetrics(ep)
+				_ = m.store.RecordEndpointHistory(ep.ID, ep.TunRTTMs, ep.LossPct, ep.SpeedMbps, ep.Score)
+				m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+				results[i] = probeOut{slot: slot, ep: ep, ok: true, rtt: rtt, colo: colo, exitIP: ip, loc: loc}
 			} else {
-				ep.InPool = false
-				ep.PoolRole = ""
+				ApplyHealthCheckResult(ep, false, 0, 100, snap.Scanner, now)
+				_ = m.store.SaveEndpointMetrics(ep)
+				m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
+				m.bus.Warnf("scanner", "Live slot %s (%s:%d) failed check (%d/%d): %v",
+					slot.Tag, ep.IP, ep.Port, ep.FailCount, snap.Scanner.HealthFailures, err)
+				evicted := ep.FailCount >= snap.Scanner.HealthFailures
+				results[i] = probeOut{slot: slot, ep: ep, ok: false, err: err, evicted: evicted}
 			}
-			ep.Score = ComputeScore(*ep, snap.Scanner, snap.Warp)
-			_ = m.store.SaveEndpointMetrics(ep)
-			_ = m.store.RecordEndpointHistory(ep.ID, ep.TunRTTMs, ep.LossPct, ep.SpeedMbps, ep.Score)
-			m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
-
-			m.mu.Lock()
-			if ip != "" {
-				m.exitIP = ip
-			}
-			if loc != "" {
-				m.exitCountry = loc
-			}
-			if colo != "" {
-				m.colo = colo
-			}
-			m.mu.Unlock()
-		} else {
-			ApplyHealthCheckResult(ep, false, 0, 100, snap.Scanner, now)
-			_ = m.store.SaveEndpointMetrics(ep)
-			m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
-			m.bus.Warnf("scanner", "Active endpoint %s:%d failed latency check (%d/%d): %v",
-				ep.IP, ep.Port, ep.FailCount, snap.Scanner.HealthFailures, err)
-
-			if ep.FailCount >= snap.Scanner.HealthFailures {
-				m.failoverFromPrimary(ctx, *ep)
-				return
-			}
-		}
+		}(idx, sl)
 	}
+	wg.Wait()
 
-	// Merit switch + warm standby selection from current healthy pool (fallback verified candidates)
-	poolEps, _ := m.store.ListPoolEndpoints()
-	if len(poolEps) == 0 {
-		poolEps, _ = m.store.ListEndpoints("candidate", "all", 40)
-	}
-	var bestCandidate *store.Endpoint
-	for i := range poolEps {
-		ep := poolEps[i]
-		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" || ep.TunRTTMs <= 0 {
+	needReconcile := len(readySlots) < m.usque.ActiveSlotCount()
+	var healthy []probeOut
+	var primaryOut *probeOut
+	for i := range results {
+		r := &results[i]
+		if r.ep == nil {
 			continue
 		}
-		if primary != nil && primary.Endpoint != nil && ep.ID == primary.Endpoint.ID {
-			continue
+		if r.slot.Role == "primary" {
+			primaryOut = r
+			if r.ok {
+				m.mu.Lock()
+				if r.exitIP != "" {
+					m.exitIP = r.exitIP
+				}
+				if r.loc != "" {
+					m.exitCountry = r.loc
+				}
+				if r.colo != "" {
+					m.colo = r.colo
+				}
+				needExitProbe := m.exitIPv4 == "" || m.exitIPv6 == "" || now.Sub(m.lastExitProbeAt) >= 30*time.Second
+				m.mu.Unlock()
+				if needExitProbe {
+					m.refreshDualStackExit(ctx)
+				}
+			}
 		}
-		if !MatchesColoFilter(ep.Colo, snap.Scanner.Colos, snap.Scanner.ExcludeColos) {
-			continue
-		}
-		if bestCandidate == nil || ep.Score > bestCandidate.Score {
-			cp := ep
-			bestCandidate = &cp
+		if r.evicted {
+			needReconcile = true
+			if r.slot.Role != "primary" {
+				m.usque.StopSlot(r.slot.Index)
+			}
+		} else if r.ok && m.allowsEndpoint(*r.ep, snap) {
+			healthy = append(healthy, *r)
 		}
 	}
 
-	if bestCandidate != nil {
-		hasStandby := false
-		for _, s := range m.usque.Slots() {
-			if s.Role == "standby" && s.State == usque.SlotReady {
-				hasStandby = true
-				break
-			}
-		}
-		if !hasStandby {
-			if _, err := m.usque.EnsureStandby(ctx, *bestCandidate); err == nil {
-				bestCandidate.Status = "standby"
-				_ = m.store.SaveEndpointMetrics(bestCandidate)
-			}
-		}
-	}
+	sort.Slice(healthy, func(i, j int) bool {
+		return CompareEndpoints(*healthy[i].ep, *healthy[j].ep, snap.Scanner)
+	})
 
-	if primary != nil && primary.Endpoint != nil && bestCandidate != nil {
-		cur, err := m.store.GetEndpoint(primary.Endpoint.ID)
-		if err == nil {
+	if len(healthy) > 0 {
+		best := healthy[0]
+		primaryUnhealthy := primaryOut == nil || primaryOut.evicted || !primaryOut.ok || !m.allowsEndpoint(*primaryOut.ep, snap)
+		switched := false
+		if primaryUnhealthy {
+			if best.slot.Role != "primary" {
+				oldLabel := ""
+				if primaryOut != nil && primaryOut.ep != nil {
+					oldLabel = fmt.Sprintf("%s:%d (%s)", primaryOut.ep.IP, primaryOut.ep.Port, primaryOut.ep.Transport)
+				}
+				if _, err := m.usque.SwitchPrimarySlot(ctx, best.slot.Index, m.switchSingboxSlot); err == nil {
+					newLabel := fmt.Sprintf("%s:%d (%s)", best.ep.IP, best.ep.Port, best.ep.Transport)
+					reason := "Failover to fastest live pool slot"
+					_ = m.store.RecordSwitchEvent(oldLabel, newLabel, reason)
+					m.emitEvent(map[string]any{"type": "switch_event", "from": oldLabel, "to": newLabel, "reason": reason})
+					m.mu.Lock()
+					m.lastSwitchAt = now
+					m.mu.Unlock()
+					m.bus.Infof("scanner", "Instant failover primary -> %s [slot=%s, RTT=%.1fms]", newLabel, best.slot.Tag, best.ep.TunRTTMs)
+					m.refreshDualStackExit(ctx)
+					switched = true
+				}
+			}
+			if primaryOut != nil && primaryOut.evicted {
+				m.usque.StopSlot(primaryOut.slot.Index)
+			}
+		} else if primaryOut != nil && primaryOut.ep != nil && best.slot.Index != primaryOut.slot.Index {
 			m.mu.Lock()
 			lastSw := m.lastSwitchAt
 			m.mu.Unlock()
-			if ShouldMeritSwitch(*cur, *bestCandidate, snap.Scanner, lastSw, now) {
-				_, _ = m.ActivateEndpoint(ctx, *bestCandidate, fmt.Sprintf("Merit switch (%.1f vs %.1f)", bestCandidate.Score, cur.Score))
+			if ShouldMeritSwitch(*primaryOut.ep, *best.ep, snap.Scanner, lastSw, now) {
+				oldLabel := fmt.Sprintf("%s:%d (%s)", primaryOut.ep.IP, primaryOut.ep.Port, primaryOut.ep.Transport)
+				if _, err := m.usque.SwitchPrimarySlot(ctx, best.slot.Index, m.switchSingboxSlot); err == nil {
+					newLabel := fmt.Sprintf("%s:%d (%s)", best.ep.IP, best.ep.Port, best.ep.Transport)
+					reason := fmt.Sprintf("Latency switch (%.1fms vs %.1fms)", best.ep.TunRTTMs, primaryOut.ep.TunRTTMs)
+					_ = m.store.RecordSwitchEvent(oldLabel, newLabel, reason)
+					m.emitEvent(map[string]any{"type": "switch_event", "from": oldLabel, "to": newLabel, "reason": reason})
+					m.mu.Lock()
+					m.lastSwitchAt = now
+					m.mu.Unlock()
+					m.bus.Infof("scanner", "Merit switched primary -> %s [slot=%s, %.1fms -> %.1fms]", newLabel, best.slot.Tag, primaryOut.ep.TunRTTMs, best.ep.TunRTTMs)
+					m.refreshDualStackExit(ctx)
+					switched = true
+				}
 			}
 		}
+		if switched {
+			m.syncDBSlotStatuses()
+		}
+	} else if primaryOut != nil && primaryOut.evicted {
+		m.failoverFromPrimary(ctx, *primaryOut.ep)
+		needReconcile = true
+	}
+
+	if needReconcile {
+		go func() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer rCancel()
+			m.ReconcilePoolSlots(rCtx)
+		}()
 	}
 }
 
@@ -1075,6 +1372,38 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		}
 	}
 
+	if ctx.Err() == nil {
+		if verifiedHist, err := m.store.ListEndpoints("verified", transportQueryFilter(snap.Warp.TransportPref), 24); err == nil && len(verifiedHist) > 0 {
+			var reprobe []store.Endpoint
+			for _, ep := range verifiedHist {
+				if m.allowsEndpoint(ep, snap) && m.canUseTransport(ep.Transport) && ep.Status != "cooldown" && ep.Status != "banned" && ep.PoolRole != "exempt" {
+					reprobe = append(reprobe, ep)
+					if len(reprobe) >= 6 {
+						break
+					}
+				}
+			}
+			if len(reprobe) > 0 {
+				updateProgress("l2_reverify_history", 0, len(reprobe), "")
+				RateLimitedBatch(ctx, reprobe, snap.Scanner.ScanProbeConcurrency, snap.Scanner.RateLimitPPS, func(cand store.Endpoint) {
+					socks := m.socketsAddrForEndpoint(cand)
+					rtt, colo, _, loc, loss, pErr := ProbeEndpointByMode(ctx, snap, snap.Scanner.ScanProbeMode, cand, socks)
+					if pErr == nil && rtt > 0 {
+						cand.TunRTTMs = math.Round(rtt*100) / 100
+						cand.LossPct = loss
+						if colo != "" {
+							cand.Colo = colo
+						}
+						if loc != "" {
+							cand.SeenAs = loc
+						}
+						recordValid(cand)
+					}
+				})
+			}
+		}
+	}
+
 	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil && ctx.Err() == nil {
 		var protos []string
 		switch snap.Warp.TransportPref {
@@ -1252,10 +1581,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 	}
 	validMu.Unlock()
 	sort.Slice(newValid, func(i, j int) bool {
-		if newValid[i].Score != newValid[j].Score {
-			return newValid[i].Score > newValid[j].Score
-		}
-		return newValid[i].TunRTTMs < newValid[j].TunRTTMs
+		return CompareEndpoints(newValid[i], newValid[j], snap.Scanner)
 	})
 
 	// Stage 3: Pre-pool Speed Test filter (drops nodes below speed_test.min_mbps before entering target pool)
@@ -1318,7 +1644,9 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 				}
 			}
 			if len(speedPassed) > 0 {
-				sort.Slice(speedPassed, func(i, j int) bool { return speedPassed[i].Score > speedPassed[j].Score })
+				sort.Slice(speedPassed, func(i, j int) bool {
+					return CompareEndpoints(speedPassed[i], speedPassed[j], snap.Scanner)
+				})
 				newValid = speedPassed
 			} else if len(speedEligible) > limit {
 				newValid = speedEligible[limit:]
@@ -1328,7 +1656,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		}
 	}
 
-	// Stage 4: Merge/replace regular target pool (cfnat-linux rule)
+	// Stage 4: Merge/replace regular target pool (cfnat-linux rule, latency-first or score-ranked)
 	curPool, _ := m.store.ListPoolEndpoints()
 	var currentRegular []store.Endpoint
 	for _, ep := range curPool {
@@ -1336,7 +1664,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 			currentRegular = append(currentRegular, ep)
 		}
 	}
-	finalPool, replaced := SelectMergedPool(currentRegular, newValid, snap.Scanner.PoolSize)
+	finalPool, replaced := SelectMergedPoolWithMode(currentRegular, newValid, snap.Scanner.PoolSize, snap.Scanner)
 	_ = m.store.ClearRegularPoolFlags()
 	for i := range finalPool {
 		ep := finalPool[i]
@@ -1345,7 +1673,7 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		_ = m.store.SetEndpointPoolState(ep.ID, true, "pool")
 		m.emitEvent(map[string]any{"type": "endpoint_update", "endpoint": ep})
 	}
-	m.bus.Infof("scanner", "Target healthy pool updated: %d/%d nodes (replaced=%v)", len(finalPool), snap.Scanner.PoolSize, replaced)
+	m.bus.Infof("scanner", "Target healthy pool updated: %d/%d nodes (replaced=%v, mode=%s)", len(finalPool), snap.Scanner.PoolSize, replaced, snap.Scanner.SelectionMode)
 
 	// Stage 5: Post-pool sequential speed test if enabled
 	if ctx.Err() == nil && m.usque.HasAnyAccount() && snap.Scanner.PostPoolSpeedTest.Enabled {
@@ -1353,28 +1681,12 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		m.runPostPoolSpeedTest(ctx)
 	}
 
-	// Stage 6: Activate/merit switch from final healthy pool
+	// Stage 6: Spin up top-N live multi-slot WARP pool and switch primary to lowest-latency slot
 	if ctx.Err() == nil && m.usque.HasAnyAccount() {
-		if m.usque.PrimaryInfo() == nil {
-			_ = m.BootstrapInitialTunnel(ctx)
-		} else if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
-			if cur, err := m.store.GetEndpoint(p.Endpoint.ID); err == nil {
-				latestPool, _ := m.store.ListPoolEndpoints()
-				for _, cand := range latestPool {
-					if cand.ID == cur.ID || !m.allowsEndpoint(cand, snap) || !m.canUseTransport(cand.Transport) || cand.TunRTTMs <= 0 || cand.Score <= 0 {
-						continue
-					}
-					m.mu.Lock()
-					lastSw := m.lastSwitchAt
-					m.mu.Unlock()
-					if ShouldMeritSwitch(*cur, cand, snap.Scanner, lastSw, time.Now()) {
-						_, _ = m.ActivateEndpoint(ctx, cand, fmt.Sprintf("Pool merit switch (%.1f vs %.1f)", cand.Score, cur.Score))
-					}
-					break
-				}
-			}
-		}
+		updateProgress("l5_reconcile_slots", 0, m.usque.ActiveSlotCount(), "")
+		m.ReconcilePoolSlots(ctx)
 	}
+	_, _ = m.store.PruneStaleEndpoints(400)
 }
 
 func (m *Monitor) PoolSnapshot() (healthy, exempt, cooldown []store.Endpoint, stats PoolStats) {
@@ -1414,9 +1726,12 @@ func (m *Monitor) PoolSnapshot() (healthy, exempt, cooldown []store.Endpoint, st
 }
 
 func (m *Monitor) State() RuntimeState {
+	snap := m.cfg.Snapshot()
 	m.mu.Lock()
 	scan := m.scan
 	exitIP := m.exitIP
+	exitIPv4 := m.exitIPv4
+	exitIPv6 := m.exitIPv6
 	exitCountry := m.exitCountry
 	colo := m.colo
 	m.mu.Unlock()
@@ -1432,10 +1747,11 @@ func (m *Monitor) State() RuntimeState {
 		if slots[i].Role == "primary" && slots[i].Endpoint != nil {
 			cp := *slots[i].Endpoint
 			activeEP = &cp
-		}
-		if slots[i].Role == "standby" && slots[i].Endpoint != nil {
-			cp := *slots[i].Endpoint
-			standbyEP = &cp
+		} else if slots[i].State == usque.SlotReady && slots[i].Endpoint != nil {
+			if standbyEP == nil || CompareEndpoints(*slots[i].Endpoint, *standbyEP, snap.Scanner) {
+				cp := *slots[i].Endpoint
+				standbyEP = &cp
+			}
 		}
 	}
 
@@ -1453,6 +1769,8 @@ func (m *Monitor) State() RuntimeState {
 		WARPRegistered: m.usque.HasAccount(),
 		WGRegistered:   m.usque.HasWGAccount(),
 		ExitIP:         exitIP,
+		ExitIPv4:       exitIPv4,
+		ExitIPv6:       exitIPv6,
 		ExitCountry:    exitCountry,
 		Colo:           colo,
 	}

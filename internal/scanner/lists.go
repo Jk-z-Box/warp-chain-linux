@@ -10,6 +10,7 @@ import (
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
 func endpointKey(ep store.Endpoint) string {
@@ -48,11 +49,11 @@ func (m *Monitor) measureEndpointSpeedViaStaging(
 	m.stagingMu.Lock()
 	defer m.stagingMu.Unlock()
 
-	info, sErr := m.usque.StartSlot(ctx, 3, ep, "staging")
+	info, sErr := m.usque.StartSlot(ctx, usque.StagingSlotIndex, ep, "staging")
 	if sErr != nil {
 		return 0, 0, "", "", sErr
 	}
-	defer m.usque.StopSlot(3)
+	defer m.usque.StopSlot(usque.StagingSlotIndex)
 
 	socksAddr := fmt.Sprintf("127.0.0.1:%d", info.Port)
 	r, c, _, l, pErr := ProbeThroughSocks(ctx, socksAddr, snap.Scanner.CheckURL)
@@ -262,6 +263,28 @@ func (m *Monitor) ClearAllLists(ctx context.Context) error {
 // OnConfigUpdated reconciles pool membership and blacklists right after config changes.
 func (m *Monitor) OnConfigUpdated(ctx context.Context) {
 	_ = m.reconcileListsWithStore(ctx)
+	m.usque.DemoteExcessPoolSlots()
+}
+
+// OnEgressConfigUpdated regenerates sing-box DNS/routing and restarts live pool slots
+// when egress_ip_mode or active slot count changes, then reconciles pool slots.
+func (m *Monitor) OnEgressConfigUpdated(ctx context.Context, egressChanged bool) {
+	m.OnConfigUpdated(ctx)
+	if egressChanged && m.usque.HasAnyAccount() {
+		primaryTag := "warp-slot-1"
+		if p := m.usque.PrimaryInfo(); p != nil {
+			primaryTag = p.Tag
+		}
+		if err := m.singbox.GenerateAndApply(ctx, primaryTag); err != nil {
+			m.bus.Warnf("scanner", "Failed re-applying sing-box config for egress change: %v", err)
+		}
+		_ = m.usque.RestartAllLiveSlots(ctx)
+		m.refreshDualStackExit(ctx)
+	}
+	if m.usque.HasAnyAccount() {
+		m.ReconcilePoolSlots(ctx)
+	}
+	m.PersistState()
 }
 
 func (m *Monitor) reconcileListsWithStore(ctx context.Context) int {

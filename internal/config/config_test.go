@@ -72,8 +72,16 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 2 {
-		t.Fatalf("expected migrated schema_version=2, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 3 {
+		t.Fatalf("expected migrated schema_version=3, got %d", cfg.Scanner.SchemaVersion)
+	}
+	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
+		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
+			cfg.Scanner.SelectionMode, cfg.Scanner.SwitchLatencyDeltaMs, cfg.Scanner.SwitchCooldownMin)
+	}
+	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 {
+		t.Fatalf("v1.3 egress/slots defaults not set: egress=%s slots=%d",
+			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots)
 	}
 	if cfg.Scanner.MaxLatencyMs != 420 || cfg.Scanner.Concurrency != 20 || cfg.Scanner.HealthFailures != 4 {
 		t.Fatalf("legacy scanner fields not migrated cleanly: lat=%d conc=%d fail=%d",

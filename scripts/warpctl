@@ -69,10 +69,12 @@ cmd_status() {
     printf "  Web 面板   : %s (用户: %s)\n" \
       "$(jq -r '.web.listen_addr' "$CONFIG_FILE")" \
       "$(jq -r '.web.username' "$CONFIG_FILE")"
-    printf "  传输偏好   : IP=%s | 协议=%s | SNI=%s\n" \
+    printf "  传输偏好   : 入站=%s | 出口=%s | 协议=%s | 选主=%s | 槽位=%s\n" \
       "$(jq -r '.warp.ip_mode' "$CONFIG_FILE")" \
+      "$(jq -r '.warp.egress_ip_mode // "dual"' "$CONFIG_FILE")" \
       "$(jq -r '.warp.transport_pref' "$CONFIG_FILE")" \
-      "$(jq -r '.warp.default_sni' "$CONFIG_FILE")"
+      "$(jq -r '.scanner.selection_mode // "latency"' "$CONFIG_FILE")" \
+      "$(jq -r '.warp.active_slots // 5' "$CONFIG_FILE")"
   fi
 
   if [[ -f "$STATE_FILE" ]]; then
@@ -88,14 +90,15 @@ cmd_status() {
       "$(jq -r '.colo // "-"' "$STATE_FILE")" \
       "$(jq -r '.active_endpoint.tun_rtt_ms // "-"' "$STATE_FILE")" \
       "$(jq -r '.active_endpoint.speed_mbps // "-"' "$STATE_FILE")"
-    printf "  落地出口   : %s (%s)\n" \
-      "$(jq -r '.exit_ip // "-"' "$STATE_FILE")" \
+    printf "  WARP 双栈  : IPv4=%s | IPv6=%s (%s)\n" \
+      "$(jq -r '.exit_ipv4 // .exit_ip // "-"' "$STATE_FILE")" \
+      "$(jq -r '.exit_ipv6 // "-"' "$STATE_FILE")" \
       "$(jq -r '.exit_country // "-"' "$STATE_FILE")"
-    printf "  目标节点池 : 健康=%s/%s (下限=%s) | 豁免=%s | 冷却=%s\n" \
+    printf "  在线槽位   : %s/%s 就绪 | 健康池=%s/%s | 冷却=%s\n" \
+      "$(jq -r '[.slots[]? | select(.state=="ready")] | length' "$STATE_FILE")" \
+      "$(jq -r '.slots | length' "$STATE_FILE")" \
       "$(jq -r '.pool.healthy_pool_count // 0' "$STATE_FILE")" \
       "$(jq -r '.pool.pool_target_size // 10' "$STATE_FILE")" \
-      "$(jq -r '.pool.min_healthy_count // 5' "$STATE_FILE")" \
-      "$(jq -r '.pool.exempt_pool_count // 0' "$STATE_FILE")" \
       "$(jq -r '.pool.cooldown_pool_count // 0' "$STATE_FILE")"
     printf "  优选扫描   : running=%s | 今日次数=%s | phase=%s\n" \
       "$(jq -r '.scan.running' "$STATE_FILE")" \

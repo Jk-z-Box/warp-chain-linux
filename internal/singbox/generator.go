@@ -31,40 +31,32 @@ func BuildConfig(
 		clashPort = 9090
 	}
 
-	// 1. Outbounds & Endpoints
-	sbOutbounds := []any{
-		map[string]any{
+	// 1. Outbounds & Endpoints (pre-declare 10 loopback live pool slots 10801..10810; zero TUN/kernel route changes)
+	var sbOutbounds []any
+	var slotTags []string
+	for i := 0; i < 10; i++ {
+		tag := fmt.Sprintf("warp-slot-%d", i+1)
+		slotTags = append(slotTags, tag)
+		sbOutbounds = append(sbOutbounds, map[string]any{
 			"type":        "socks",
-			"tag":         "warp-slot-1",
+			"tag":         tag,
 			"server":      "127.0.0.1",
-			"server_port": basePort,
+			"server_port": basePort + i,
 			"version":     "5",
-		},
-		map[string]any{
-			"type":        "socks",
-			"tag":         "warp-slot-2",
-			"server":      "127.0.0.1",
-			"server_port": basePort + 1,
-			"version":     "5",
-		},
-		map[string]any{
-			"type":        "socks",
-			"tag":         "warp-slot-3",
-			"server":      "127.0.0.1",
-			"server_port": basePort + 2,
-			"version":     "5",
-		},
+		})
+	}
+	sbOutbounds = append(sbOutbounds,
 		map[string]any{
 			"type":      "selector",
 			"tag":       "warp-transport",
-			"outbounds": []string{"warp-slot-1", "warp-slot-2", "warp-slot-3"},
+			"outbounds": slotTags,
 			"default":   primarySlotTag,
 		},
 		map[string]any{
 			"type": "direct",
 			"tag":  "direct",
 		},
-	}
+	)
 
 	var sbEndpoints []any
 	validTargets := map[string]bool{
@@ -145,10 +137,13 @@ func BuildConfig(
 		validTargets[g.Tag] = true
 	}
 
-	// 2. Inbounds & per-inbound routing rules
+	// 2. Inbounds & per-inbound routing rules (Tailscale / private LAN bypass comes BEFORE inbound routing)
 	var sbInbounds []any
 	sbRules := []any{
 		map[string]any{"action": "sniff"},
+		map[string]any{"ip_is_private": true, "outbound": "direct"},
+		map[string]any{"ip_cidr": []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"}, "outbound": "direct"},
+		map[string]any{"domain_suffix": []string{"ts.net", "local", "lan", "arpa"}, "outbound": "direct"},
 	}
 
 	for _, in := range inbounds {
@@ -223,30 +218,53 @@ func BuildConfig(
 		})
 	}
 
+	dnsCfg := map[string]any{
+		"servers": []any{
+			map[string]any{
+				"type":   "https",
+				"tag":    "dns-warp",
+				"server": "1.1.1.1",
+				"detour": "warp-transport",
+			},
+			map[string]any{
+				"type":   "udp",
+				"tag":    "dns-warp-v6",
+				"server": "2606:4700:4700::1111",
+				"detour": "warp-transport",
+			},
+			map[string]any{
+				"type": "local",
+				"tag":  "dns-local",
+			},
+		},
+		"rules": []any{
+			map[string]any{
+				"domain_suffix": []string{"ts.net", "local", "lan", "arpa"},
+				"server":        "dns-local",
+			},
+		},
+		"final": "dns-warp",
+	}
+	defaultResolver := "dns-warp"
+	switch cfg.Warp.EgressIPMode {
+	case "ipv4":
+		dnsCfg["strategy"] = "ipv4_only"
+	case "ipv6":
+		dnsCfg["strategy"] = "ipv6_only"
+		dnsCfg["final"] = "dns-warp-v6"
+		defaultResolver = "dns-warp-v6"
+	}
+
 	doc := map[string]any{
 		"log": map[string]any{
 			"level":     "info",
 			"timestamp": true,
 		},
-		"dns": map[string]any{
-			"servers": []any{
-				map[string]any{
-					"type":   "https",
-					"tag":    "dns-warp",
-					"server": "1.1.1.1",
-					"detour": "warp-transport",
-				},
-				map[string]any{
-					"type": "local",
-					"tag":  "dns-local",
-				},
-			},
-			"final": "dns-warp",
-		},
+		"dns":       dnsCfg,
 		"inbounds":  sbInbounds,
 		"outbounds": sbOutbounds,
 		"route": map[string]any{
-			"default_domain_resolver": "dns-warp",
+			"default_domain_resolver": defaultResolver,
 			"rules":                   sbRules,
 			"final":                   "warp-transport",
 		},

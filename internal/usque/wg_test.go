@@ -26,22 +26,31 @@ func TestBuildWGSlotConfigWithRealSingBoxCheck(t *testing.T) {
 
 	tmp := t.TempDir()
 	for _, tc := range []struct {
-		name string
-		ep   store.Endpoint
-		res  []int
+		name   string
+		ep     store.Endpoint
+		res    []int
+		egress string
 	}{
 		{
-			name: "ipv4-wg",
-			ep:   store.Endpoint{IP: "162.159.192.1", Port: 2408, IPVersion: 4, Transport: "wg"},
-			res:  []int{1, 2, 3},
+			name:   "ipv4-wg-dual",
+			ep:     store.Endpoint{IP: "162.159.192.1", Port: 2408, IPVersion: 4, Transport: "wg"},
+			res:    []int{1, 2, 3},
+			egress: "dual",
 		},
 		{
-			name: "ipv6-wg",
-			ep:   store.Endpoint{IP: "2606:4700:d0::a29f:c001", Port: 2408, IPVersion: 6, Transport: "wg"},
-			res:  nil,
+			name:   "ipv4-wg-v4only",
+			ep:     store.Endpoint{IP: "162.159.192.1", Port: 2408, IPVersion: 4, Transport: "wg"},
+			res:    nil,
+			egress: "ipv4",
+		},
+		{
+			name:   "ipv6-wg-v6only",
+			ep:     store.Endpoint{IP: "2606:4700:d0::a29f:c001", Port: 2408, IPVersion: 6, Transport: "wg"},
+			res:    nil,
+			egress: "ipv6",
 		},
 	} {
-		doc := BuildWGSlotConfig(10803, tc.ep, acc, 1280, tc.res)
+		doc := BuildWGSlotConfig(10803, tc.ep, acc, 1280, tc.res, tc.egress)
 		b, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
 			t.Fatalf("%s marshal: %v", tc.name, err)

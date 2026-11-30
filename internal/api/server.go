@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,6 +115,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/endpoints", auth(s.handleListEndpoints))
 	mux.HandleFunc("POST /api/endpoints", auth(s.handleAddEndpoints))
+	mux.HandleFunc("POST /api/endpoints/prune", auth(s.handlePruneEndpoints))
+	mux.HandleFunc("POST /api/slots/reconcile", auth(s.handleReconcileSlots))
 	mux.HandleFunc("DELETE /api/endpoints/{id}", auth(s.handleDeleteEndpoint))
 	mux.HandleFunc("POST /api/endpoints/{id}/action", auth(s.handleEndpointAction))
 	mux.HandleFunc("GET /api/endpoints/{id}/history", auth(s.handleEndpointHistory))
@@ -568,15 +571,55 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	trans := r.URL.Query().Get("transport")
-	eps, err := s.store.ListEndpoints(status, trans, 1500)
+	limit := 600
+	if status == "raw" {
+		limit = 300
+	}
+	eps, err := s.store.ListEndpoints(status, trans, limit)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
+	}
+	snap := s.cfg.Snapshot()
+	if len(eps) > 1 && status != "cooldown" && status != "banned" && status != "raw" {
+		sort.SliceStable(eps, func(i, j int) bool {
+			a, b := eps[i], eps[j]
+			if status == "all" || status == "in_pool" {
+				if a.Pinned != b.Pinned {
+					return a.Pinned
+				}
+				if (a.Status == "active") != (b.Status == "active") {
+					return a.Status == "active"
+				}
+				if a.InPool != b.InPool {
+					return a.InPool
+				}
+			}
+			return scanner.CompareEndpoints(a, b, snap.Scanner)
+		})
 	}
 	if eps == nil {
 		eps = []store.Endpoint{}
 	}
 	writeJSON(w, 200, eps)
+}
+
+func (s *Server) handlePruneEndpoints(w http.ResponseWriter, r *http.Request) {
+	n, err := s.store.PruneStaleEndpoints(400)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "pruned": n})
+}
+
+func (s *Server) handleReconcileSlots(w http.ResponseWriter, r *http.Request) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		s.monitor.ReconcilePoolSlots(ctx)
+	}()
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAddEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -1261,17 +1304,22 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid config json")
 		return
 	}
+	prevSnap := s.cfg.Snapshot()
 	err := s.cfg.Update(func(c *config.AppConfig) error {
 		c.Warp.IPMode = incoming.Warp.IPMode
+		c.Warp.EgressIPMode = incoming.Warp.EgressIPMode
 		c.Warp.TransportPref = incoming.Warp.TransportPref
 		c.Warp.DefaultSNI = incoming.Warp.DefaultSNI
 		c.Warp.MTU = incoming.Warp.MTU
 		c.Warp.WGMTU = incoming.Warp.WGMTU
 		c.Warp.WGReserved = append([]int(nil), incoming.Warp.WGReserved...)
 		c.Warp.UDPTimeoutSec = incoming.Warp.UDPTimeoutSec
+		if incoming.Warp.ActiveSlots >= 2 {
+			c.Warp.ActiveSlots = incoming.Warp.ActiveSlots
+		}
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
-		incoming.Scanner.SchemaVersion = 2
+		incoming.Scanner.SchemaVersion = 3
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {
@@ -1283,7 +1331,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
-	s.monitor.OnConfigUpdated(r.Context())
+	newSnap := s.cfg.Snapshot()
+	egressChanged := prevSnap.Warp.EgressIPMode != newSnap.Warp.EgressIPMode
+	s.monitor.OnEgressConfigUpdated(r.Context(), egressChanged)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

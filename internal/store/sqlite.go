@@ -521,6 +521,10 @@ func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) (
 		query += ` AND in_pool=1 AND status NOT IN ('banned','cooldown')`
 	case "exempt":
 		query += ` AND in_pool=1 AND pool_role='exempt' AND status NOT IN ('banned','cooldown')`
+	case "verified":
+		query += ` AND tun_rtt_ms > 0 AND status NOT IN ('banned','cooldown')`
+	case "raw":
+		query += ` AND tun_rtt_ms <= 0 AND in_pool=0 AND status='candidate'`
 	default:
 		query += ` AND status=?`
 		args = append(args, statusFilter)
@@ -529,7 +533,7 @@ func (s *Store) ListEndpoints(statusFilter, transportFilter string, limit int) (
 		query += ` AND transport=?`
 		args = append(args, transportFilter)
 	}
-	query += ` ORDER BY pinned DESC, in_pool DESC, CASE status WHEN 'active' THEN 0 WHEN 'standby' THEN 1 WHEN 'candidate' THEN 2 WHEN 'cooldown' THEN 3 ELSE 4 END ASC, score DESC, tun_rtt_ms ASC, id ASC`
+	query += ` ORDER BY pinned DESC, in_pool DESC, CASE status WHEN 'active' THEN 0 WHEN 'standby' THEN 1 WHEN 'candidate' THEN 2 WHEN 'cooldown' THEN 3 ELSE 4 END ASC, CASE WHEN tun_rtt_ms > 0 THEN 0 ELSE 1 END ASC, tun_rtt_ms ASC, score DESC, id ASC`
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
@@ -588,6 +592,73 @@ func (s *Store) SetEndpointPoolState(id int64, inPool bool, role string) error {
 func (s *Store) ClearOtherActiveStatus(keepID int64) error {
 	_, err := s.db.Exec(`UPDATE endpoints SET status='candidate' WHERE status='active' AND id != ?`, keepID)
 	return err
+}
+
+// ClearStaleSlotStatuses resets expired active/standby DB status markers that no longer
+// correspond to any live WARP tunnel slot.
+func (s *Store) ClearStaleSlotStatuses(activeID int64, poolStandbyIDs []int64) error {
+	keep := make(map[int64]bool)
+	if activeID > 0 {
+		keep[activeID] = true
+	}
+	for _, id := range poolStandbyIDs {
+		if id > 0 {
+			keep[id] = true
+		}
+	}
+	rows, err := s.db.Query(`SELECT id, status FROM endpoints WHERE status IN ('active','standby')`)
+	if err != nil {
+		return err
+	}
+	var resetIDs []int64
+	for rows.Next() {
+		var id int64
+		var st string
+		if rows.Scan(&id, &st) == nil && !keep[id] {
+			resetIDs = append(resetIDs, id)
+		}
+	}
+	_ = rows.Close()
+	for _, id := range resetIDs {
+		_, _ = s.db.Exec(`UPDATE endpoints SET status='candidate' WHERE id=?`, id)
+	}
+	if activeID > 0 {
+		_, _ = s.db.Exec(`UPDATE endpoints SET status='active' WHERE id=? AND status NOT IN ('banned','cooldown')`, activeID)
+	}
+	for _, id := range poolStandbyIDs {
+		if id > 0 && id != activeID {
+			_, _ = s.db.Exec(`UPDATE endpoints SET status='standby' WHERE id=? AND status NOT IN ('banned','cooldown','active')`, id)
+		}
+	}
+	return nil
+}
+
+// PruneStaleEndpoints deletes excess unverified raw candidate rows beyond maxKeepPerGroup
+// per (transport, ip_version), keeping all verified, in-pool, cooldown, banned, and pinned endpoints.
+func (s *Store) PruneStaleEndpoints(maxKeepPerGroup int) (int64, error) {
+	if maxKeepPerGroup <= 0 {
+		maxKeepPerGroup = 400
+	}
+	res, err := s.db.Exec(`
+		DELETE FROM endpoints
+		WHERE in_pool = 0
+		  AND pinned = 0
+		  AND status = 'candidate'
+		  AND tun_rtt_ms <= 0
+		  AND rtt_ms <= 0
+		  AND id NOT IN (
+			SELECT id FROM (
+				SELECT id,
+				       ROW_NUMBER() OVER (PARTITION BY transport, ip_version ORDER BY source_id ASC, id ASC) AS rn
+				FROM endpoints
+				WHERE in_pool = 0 AND pinned = 0 AND status = 'candidate' AND tun_rtt_ms <= 0 AND rtt_ms <= 0
+			) WHERE rn <= ?
+		  )
+	`, maxKeepPerGroup)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) FindEndpointByIP(ip string) ([]Endpoint, error) {

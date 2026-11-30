@@ -76,20 +76,24 @@ func TestBuildConfigWithRealSingBoxCheck(t *testing.T) {
 		{Tag: "grp-auto", Name: "Auto", Type: "urltest", MemberTagsJSON: `["out-vmess","out-socks"]`, IntervalSec: 300},
 	}
 
-	doc, err := BuildConfig(cfg.Snapshot(), inbounds, outbounds, groups, "warp-slot-1")
-	if err != nil {
-		t.Fatalf("BuildConfig: %v", err)
-	}
-	b, _ := json.MarshalIndent(doc, "", "  ")
-	cfgPath := filepath.Join(tmpDir, "sing-box.json")
-	if err := os.WriteFile(cfgPath, b, 0600); err != nil {
-		t.Fatal(err)
-	}
+	for _, egress := range []string{"dual", "ipv4", "ipv6"} {
+		snap := cfg.Snapshot()
+		snap.Warp.EgressIPMode = egress
+		doc, err := BuildConfig(snap, inbounds, outbounds, groups, "warp-slot-1")
+		if err != nil {
+			t.Fatalf("BuildConfig(%s): %v", egress, err)
+		}
+		b, _ := json.MarshalIndent(doc, "", "  ")
+		cfgPath := filepath.Join(tmpDir, "sing-box-"+egress+".json")
+		if err := os.WriteFile(cfgPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
 
-	cmd := exec.Command(singboxBin, "check", "-c", cfgPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("sing-box check failed: %v\n%s\nConfig:\n%s", err, string(out), string(b))
+		cmd := exec.Command(singboxBin, "check", "-c", cfgPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sing-box check (%s) failed: %v\n%s\nConfig:\n%s", egress, err, string(out), string(b))
+		}
 	}
 }
 
