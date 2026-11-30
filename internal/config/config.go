@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/bcrypt"
@@ -100,6 +101,19 @@ type BlacklistSpeedTestConfig struct {
 	Concurrency   int  `json:"concurrency"`
 }
 
+type UnlockMonitorConfig struct {
+	Enabled            bool     `json:"enabled"`
+	IntervalMin        int      `json:"interval_min"`
+	TimeoutSec         int      `json:"timeout_sec"`
+	AutoRefresh        bool     `json:"auto_refresh"`
+	AutoReregister     bool     `json:"auto_reregister"`
+	RequiredServices   []string `json:"required_services"`
+	TriggerMode        string   `json:"trigger_mode"`         // any | all
+	FailThreshold      int      `json:"fail_threshold"`       // consecutive failures before refresh
+	RefreshCooldownMin int      `json:"refresh_cooldown_min"` // cooldown between auto refreshes
+	MaxRefreshAttempts int      `json:"max_refresh_attempts"` // max slots/candidates tested per refresh
+}
+
 type ScannerConfig struct {
 	SchemaVersion int  `json:"schema_version"`
 	Enabled       bool `json:"enabled"`
@@ -159,6 +173,7 @@ type ScannerConfig struct {
 	PostPoolSpeedTest  PostPoolSpeedTestConfig  `json:"post_pool_speed_test"`
 	BlacklistSpeedTest BlacklistSpeedTestConfig `json:"blacklist_speed_test"`
 	IPBlacklist        []string                 `json:"ip_blacklist"`
+	UnlockMonitor      UnlockMonitorConfig      `json:"unlock_monitor"`
 
 	// Legacy speed fields kept synchronized for compatibility
 	MinSpeedMbps  float64 `json:"min_speed_mbps"`
@@ -228,7 +243,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 3,
+		SchemaVersion: 4,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -315,6 +330,18 @@ func defaultScannerConfig() ScannerConfig {
 			Concurrency:   1,
 		},
 		IPBlacklist: []string{},
+		UnlockMonitor: UnlockMonitorConfig{
+			Enabled:            true,
+			IntervalMin:        30,
+			TimeoutSec:         8,
+			AutoRefresh:        true,
+			AutoReregister:     false,
+			RequiredServices:   []string{"chatgpt", "netflix"},
+			TriggerMode:        "any",
+			FailThreshold:      2,
+			RefreshCooldownMin: 15,
+			MaxRefreshAttempts: 3,
+		},
 
 		MinSpeedMbps:  2,
 		SpeedTestTopK: 8,
@@ -469,6 +496,63 @@ func (c *AppConfig) EnsureDefaults() {
 		}
 		sc.SchemaVersion = 3
 	}
+	// Migrate v1.3.x -> v1.4.0 (SchemaVersion < 4): Streaming & AI unlock monitor defaults
+	if sc.SchemaVersion < 4 {
+		sc.UnlockMonitor.Enabled = true
+		sc.UnlockMonitor.AutoRefresh = true
+		sc.UnlockMonitor.AutoReregister = false
+		if len(sc.UnlockMonitor.RequiredServices) == 0 {
+			sc.UnlockMonitor.RequiredServices = []string{"chatgpt", "netflix"}
+		}
+		if sc.UnlockMonitor.IntervalMin <= 0 {
+			sc.UnlockMonitor.IntervalMin = 30
+		}
+		if sc.UnlockMonitor.TimeoutSec <= 0 {
+			sc.UnlockMonitor.TimeoutSec = 8
+		}
+		if sc.UnlockMonitor.TriggerMode == "" {
+			sc.UnlockMonitor.TriggerMode = "any"
+		}
+		if sc.UnlockMonitor.FailThreshold <= 0 {
+			sc.UnlockMonitor.FailThreshold = 2
+		}
+		if sc.UnlockMonitor.RefreshCooldownMin <= 0 {
+			sc.UnlockMonitor.RefreshCooldownMin = 15
+		}
+		if sc.UnlockMonitor.MaxRefreshAttempts <= 0 {
+			sc.UnlockMonitor.MaxRefreshAttempts = 3
+		}
+		sc.SchemaVersion = 4
+	}
+	if sc.UnlockMonitor.IntervalMin < 5 {
+		sc.UnlockMonitor.IntervalMin = 30
+	}
+	if sc.UnlockMonitor.TimeoutSec < 3 || sc.UnlockMonitor.TimeoutSec > 20 {
+		if sc.UnlockMonitor.TimeoutSec <= 0 {
+			sc.UnlockMonitor.TimeoutSec = 8
+		} else if sc.UnlockMonitor.TimeoutSec < 3 {
+			sc.UnlockMonitor.TimeoutSec = 3
+		} else {
+			sc.UnlockMonitor.TimeoutSec = 20
+		}
+	}
+	switch sc.UnlockMonitor.TriggerMode {
+	case "any", "all":
+	default:
+		sc.UnlockMonitor.TriggerMode = "any"
+	}
+	if sc.UnlockMonitor.FailThreshold <= 0 {
+		sc.UnlockMonitor.FailThreshold = 2
+	}
+	if sc.UnlockMonitor.RefreshCooldownMin < 3 {
+		sc.UnlockMonitor.RefreshCooldownMin = 15
+	}
+	if sc.UnlockMonitor.MaxRefreshAttempts < 1 {
+		sc.UnlockMonitor.MaxRefreshAttempts = 3
+	} else if sc.UnlockMonitor.MaxRefreshAttempts > 6 {
+		sc.UnlockMonitor.MaxRefreshAttempts = 6
+	}
+	sc.UnlockMonitor.RequiredServices = normalizeUnlockServices(sc.UnlockMonitor.RequiredServices)
 	if c.Warp.ActiveSlots < 2 {
 		c.Warp.ActiveSlots = 2
 	} else if c.Warp.ActiveSlots > 10 {
@@ -764,6 +848,23 @@ func (c *AppConfig) saveLocked() error {
 	return nil
 }
 
+func normalizeUnlockServices(in []string) []string {
+	valid := map[string]bool{
+		"chatgpt": true, "claude": true, "gemini": true,
+		"netflix": true, "youtube": true, "disney": true,
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if valid[k] && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 func copyNonNilStrings(in []string) []string {
 	if len(in) == 0 {
 		return []string{}
@@ -793,6 +894,7 @@ func (c *AppConfig) Snapshot() ConfigData {
 	cp.Scanner.IPBlacklist = copyNonNilStrings(c.Scanner.IPBlacklist)
 	cp.Scanner.PostPoolSpeedTest.ExemptList = copyNonNilStrings(c.Scanner.PostPoolSpeedTest.ExemptList)
 	cp.Scanner.PostPoolSpeedTest.ForceTestList = copyNonNilStrings(c.Scanner.PostPoolSpeedTest.ForceTestList)
+	cp.Scanner.UnlockMonitor.RequiredServices = copyNonNilStrings(c.Scanner.UnlockMonitor.RequiredServices)
 	return cp
 }
 

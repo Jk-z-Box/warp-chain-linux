@@ -64,6 +64,7 @@ type RuntimeState struct {
 	ExitIPv6       string           `json:"exit_ipv6"`
 	ExitCountry    string           `json:"exit_country"`
 	Colo           string           `json:"colo"`
+	Unlock         UnlockReport     `json:"unlock"`
 }
 
 type Monitor struct {
@@ -71,6 +72,8 @@ type Monitor struct {
 	stagingMu    sync.Mutex
 	postSpeedMu  sync.Mutex
 	reconcileMu  sync.Mutex
+	unlockMu     sync.Mutex
+	unlockOpMu   sync.Mutex
 	cfg          *config.AppConfig
 	store        *store.Store
 	usque        *usque.Manager
@@ -89,16 +92,20 @@ type Monitor struct {
 	colo         string
 	cancel       context.CancelFunc
 
-	postSpeedRunning  bool
-	postSpeedDone     int
-	postSpeedTotal    int
-	postSpeedTarget   string
-	lastLatencyAt     time.Time
-	lastHealthAt      time.Time
-	lastRecoveryAt    time.Time
-	lastBlacklistAt   time.Time
-	lastStackCheckAt  time.Time
-	lastExitProbeAt   time.Time
+	postSpeedRunning    bool
+	postSpeedDone       int
+	postSpeedTotal      int
+	postSpeedTarget     string
+	lastLatencyAt       time.Time
+	lastHealthAt        time.Time
+	lastRecoveryAt      time.Time
+	lastBlacklistAt     time.Time
+	lastStackCheckAt    time.Time
+	lastExitProbeAt     time.Time
+	lastUnlockAt        time.Time
+	lastUnlockRefreshAt time.Time
+	startedAt           time.Time
+	unlock              UnlockReport
 
 	evMu   sync.Mutex
 	evSubs map[chan map[string]any]struct{}
@@ -152,6 +159,11 @@ func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *s
 		hasIPv6: host.HasIPv6,
 		scan: ScanProgress{
 			TodayDate: time.Now().Format("2006-01-02"),
+		},
+		startedAt: time.Now(),
+		unlock: UnlockReport{
+			RequiredPassed: true,
+			Services:       DefaultUntestedUnlockServices(),
 		},
 		evSubs: make(map[chan map[string]any]struct{}),
 	}
@@ -327,6 +339,22 @@ func (m *Monitor) loop(ctx context.Context) {
 					defer cancel()
 					m.runBlacklistSpeedTestCycle(bCtx)
 				}()
+			}
+
+			um := snap.Scanner.UnlockMonitor
+			if hasAcc && um.Enabled && len(um.RequiredServices) > 0 && now.Sub(m.startedAt) >= 25*time.Second {
+				umInt := time.Duration(um.IntervalMin) * time.Minute
+				if umInt < 5*time.Minute {
+					umInt = 30 * time.Minute
+				}
+				if m.lastUnlockAt.IsZero() || now.Sub(m.lastUnlockAt) >= umInt {
+					m.lastUnlockAt = now
+					go func() {
+						uCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+						defer cancel()
+						m.RunUnlockCheck(uCtx, false, true)
+					}()
+				}
 			}
 
 			m.mu.Lock()
@@ -1773,6 +1801,7 @@ func (m *Monitor) State() RuntimeState {
 		ExitIPv6:       exitIPv6,
 		ExitCountry:    exitCountry,
 		Colo:           colo,
+		Unlock:         m.UnlockSnapshot(),
 	}
 }
 

@@ -147,6 +147,51 @@ func (m *Manager) RegisterWG(ctx context.Context) (*WGAccountConfig, error) {
 	return m.LoadWGAccount()
 }
 
+// ForceRegisterWG registers a fresh free WARP WireGuard account via `warpscout register`,
+// backing up wg-account.json and warpscout-account.json and restoring on failure.
+func (m *Manager) ForceRegisterWG(ctx context.Context) (*WGAccountConfig, error) {
+	wgPath := m.wgAccountPath()
+	wsPath := m.warpscoutAccountPath()
+	wgBak := wgPath + ".bak"
+	wsBak := wsPath + ".bak"
+	hadWG, hadWS := false, false
+	if b, err := os.ReadFile(wgPath); err == nil && len(b) > 0 {
+		if os.WriteFile(wgBak, b, 0600) == nil {
+			hadWG = true
+		}
+		_ = os.Remove(wgPath)
+	}
+	if b, err := os.ReadFile(wsPath); err == nil && len(b) > 0 {
+		if os.WriteFile(wsBak, b, 0600) == nil {
+			hadWS = true
+		}
+		_ = os.Remove(wsPath)
+	}
+	acc, err := m.RegisterWG(ctx)
+	if err != nil {
+		if hadWG {
+			if b, rErr := os.ReadFile(wgBak); rErr == nil {
+				_ = os.WriteFile(wgPath, b, 0600)
+			}
+			_ = os.Remove(wgBak)
+		}
+		if hadWS {
+			if b, rErr := os.ReadFile(wsBak); rErr == nil {
+				_ = os.WriteFile(wsPath, b, 0600)
+			}
+			_ = os.Remove(wsBak)
+		}
+		return nil, err
+	}
+	if hadWG {
+		_ = os.Remove(wgBak)
+	}
+	if hadWS {
+		_ = os.Remove(wsBak)
+	}
+	return acc, nil
+}
+
 func formatCIDRAddr(addr, suffix string) string {
 	s := strings.TrimSpace(addr)
 	if s == "" {

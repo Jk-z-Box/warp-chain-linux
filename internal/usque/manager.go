@@ -187,6 +187,35 @@ func (m *Manager) Register(ctx context.Context, jwt, deviceName string) (*Accoun
 	return m.LoadAccount()
 }
 
+// ForceRegister enrolls a fresh free Cloudflare WARP MASQUE device account,
+// backing up any existing account file and restoring it if registration fails.
+func (m *Manager) ForceRegister(ctx context.Context) (*AccountConfig, error) {
+	snap := m.cfg.Snapshot()
+	accPath := snap.Paths.UsqueAccount
+	bakPath := accPath + ".bak"
+	hadBak := false
+	if orig, err := os.ReadFile(accPath); err == nil && len(orig) > 0 {
+		if wErr := os.WriteFile(bakPath, orig, 0600); wErr == nil {
+			hadBak = true
+		}
+		_ = os.Remove(accPath)
+	}
+	acc, err := m.Register(ctx, "", "")
+	if err != nil {
+		if hadBak {
+			if b, rErr := os.ReadFile(bakPath); rErr == nil {
+				_ = os.WriteFile(accPath, b, 0600)
+			}
+			_ = os.Remove(bakPath)
+		}
+		return nil, err
+	}
+	if hadBak {
+		_ = os.Remove(bakPath)
+	}
+	return acc, nil
+}
+
 func (m *Manager) Slots() []SlotInfo {
 	n := m.ActiveSlotCount()
 	m.mu.Lock()

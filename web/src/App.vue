@@ -291,6 +291,8 @@ function connectWS() {
         switchEvents.value.unshift({
           id: Date.now(), from_endpoint: msg.from, to_endpoint: msg.to, reason: msg.reason, created_at: Math.floor(Date.now() / 1000),
         })
+      } else if (msg.type === 'unlock_update') {
+        if (status.value?.runtime) status.value.runtime.unlock = msg.unlock
       } else if (msg.type === 'tick') {
         if (status.value) status.value.runtime = msg.runtime
         if (msg.connections) connections.value = msg.connections
@@ -369,6 +371,85 @@ async function reconcileSlots() {
     await api('/api/slots/reconcile', { method: 'POST' })
     notify('已触发多槽位实时隧道重整（按当前策略补齐并发热切换最优节点）')
   } catch (e: any) { notify(e.message) }
+}
+
+const unlockRefreshAllowReg = ref(false)
+const unlockServiceList = [
+  { id: 'chatgpt', name: 'ChatGPT / OpenAI', cat: 'AI' },
+  { id: 'claude', name: 'Claude', cat: 'AI' },
+  { id: 'gemini', name: 'Google Gemini', cat: 'AI' },
+  { id: 'netflix', name: 'Netflix', cat: '流媒体' },
+  { id: 'youtube', name: 'YouTube Premium', cat: '流媒体' },
+  { id: 'disney', name: 'Disney+', cat: '流媒体' },
+]
+
+function isUnlockRequired(id: string): boolean {
+  const arr = sysConfig.value?.scanner?.unlock_monitor?.required_services || []
+  return arr.includes(id)
+}
+
+async function persistUnlockConfig(msg: string) {
+  if (!sysConfig.value) return
+  try {
+    await api('/api/config', { method: 'PUT', body: JSON.stringify(sysConfig.value) })
+    notify(msg)
+  } catch (e: any) { notify(e.message) }
+}
+
+async function toggleUnlockEnabled() {
+  if (!sysConfig.value?.scanner?.unlock_monitor) return
+  await persistUnlockConfig(sysConfig.value.scanner.unlock_monitor.enabled ? '已开启流媒体/AI解锁定时监控' : '已关闭流媒体/AI解锁定时监控')
+}
+
+async function toggleUnlockRequired(id: string) {
+  if (!sysConfig.value?.scanner?.unlock_monitor) return
+  const cur: string[] = [...(sysConfig.value.scanner.unlock_monitor.required_services || [])]
+  const idx = cur.indexOf(id)
+  if (idx >= 0) cur.splice(idx, 1)
+  else cur.push(id)
+  sysConfig.value.scanner.unlock_monitor.required_services = cur
+  await persistUnlockConfig(`已更新需解锁监测服务 (${cur.length} 项)`)
+}
+
+async function runUnlockCheck(checkAll = true) {
+  try {
+    notify('正在通过当前 WARP 出口检测流媒体与 AI 解锁状态...')
+    const rep = await api<any>('/api/unlock/check', {
+      method: 'POST',
+      body: JSON.stringify({ check_all: checkAll, auto_refresh: false }),
+    })
+    if (status.value?.runtime) status.value.runtime.unlock = rep
+    notify(rep.required_passed ? '解锁检测完成：已满足全部必选服务' : '解锁检测完成：存在未解锁服务，可点击「重新获取 WARP 出口」')
+  } catch (e: any) { notify(e.message) }
+}
+
+async function refreshUnlockExit() {
+  try {
+    notify('正在轮换槽位/节点以重新获取可用 WARP 解锁出口...')
+    const res = await api<any>('/api/unlock/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ reregister: unlockRefreshAllowReg.value }),
+    })
+    if (status.value?.runtime && res.unlock) status.value.runtime.unlock = res.unlock
+    notify(res.message || '已完成 WARP 出口重获取')
+    await loadAll()
+  } catch (e: any) { notify(e.message) }
+}
+
+function unlockBadge(st: string) {
+  if (st === 'unlocked') return 'badge-green'
+  if (st === 'originals_only') return 'badge-amber'
+  if (st === 'blocked' || st === 'error') return 'badge-red'
+  return 'badge-muted'
+}
+
+function unlockStatusLabel(s: any) {
+  const reg = s.region ? ` (${s.region})` : ''
+  if (s.status === 'unlocked') return `已解锁${reg}`
+  if (s.status === 'originals_only') return `仅自制剧${reg}`
+  if (s.status === 'blocked') return `受限${reg}`
+  if (s.status === 'error') return '超时/错误'
+  return '未检测'
 }
 
 async function pruneEndpoints() {
@@ -933,6 +1014,68 @@ function egressLabel(mode: string) {
         </div>
       </div>
 
+      <!-- Streaming & AI Unlock Monitor Card -->
+      <div class="card">
+        <div class="flex between wrap gap-2" style="margin-bottom:10px;">
+          <div class="flex gap-2 wrap">
+            <strong>流媒体 / AI 服务解锁监控</strong>
+            <label v-if="sysConfig?.scanner?.unlock_monitor" class="badge" :class="sysConfig.scanner.unlock_monitor.enabled ? 'badge-green' : 'badge-muted'" style="cursor:pointer;">
+              <input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" @change="toggleUnlockEnabled" />
+              {{ sysConfig.scanner.unlock_monitor.enabled ? '已启用定时监控' : '定时监控已关闭' }}
+            </label>
+            <span v-if="status?.runtime?.unlock?.checked_at" class="badge" :class="status.runtime.unlock.required_passed ? 'badge-green' : 'badge-amber'">
+              {{ status.runtime.unlock.required_passed ? '必选服务已达标' : `未达标 (连续 ${status.runtime.unlock.fail_streak} 次)` }}
+            </span>
+          </div>
+          <div class="flex gap-2 wrap">
+            <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" v-model="unlockRefreshAllowReg" /> 重注册免费账号换IP
+            </label>
+            <button class="btn btn-sm btn-primary" :disabled="status?.runtime?.unlock?.running" @click="runUnlockCheck(true)">
+              {{ status?.runtime?.unlock?.running ? '检测中...' : '立即检测全部' }}
+            </button>
+            <button class="btn btn-sm" :disabled="status?.runtime?.unlock?.refreshing" @click="refreshUnlockExit">
+              {{ status?.runtime?.unlock?.refreshing ? '重获取中...' : '重新获取 WARP 出口' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div
+            v-for="s in (status?.runtime?.unlock?.services || [])"
+            :key="s.id"
+            style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;min-width:0;"
+            :style="{ borderColor: isUnlockRequired(s.id) ? 'rgba(56,189,248,0.45)' : 'var(--border)' }"
+          >
+            <div class="flex between gap-2" style="margin-bottom:4px;">
+              <strong style="font-size:13px;">{{ s.name }}</strong>
+              <span class="badge" :class="unlockBadge(s.status)">{{ unlockStatusLabel(s) }}</span>
+            </div>
+            <div class="flex between gap-2">
+              <span class="muted ellipsis" style="font-size:11px;max-width:145px;" :title="s.detail">{{ s.detail || (s.category==='ai' ? 'AI 服务' : '流媒体') }}</span>
+              <button
+                class="btn btn-sm"
+                style="padding:2px 7px;font-size:11px;"
+                :class="isUnlockRequired(s.id) ? 'btn-primary' : ''"
+                @click="toggleUnlockRequired(s.id)"
+              >
+                {{ isUnlockRequired(s.id) ? '✓ 必选监测' : '+ 设为必选' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="muted flex between wrap gap-2" style="font-size:12px;margin-top:8px;">
+          <span>
+            点击各卡片右下角可多选需要保障解锁的服务（当前已选: {{ (sysConfig?.scanner?.unlock_monitor?.required_services || []).join(', ') || '无' }}）
+          </span>
+          <span v-if="status?.runtime?.unlock?.last_refresh_result || status?.runtime?.unlock?.checked_at">
+            上次检测: {{ status?.runtime?.unlock?.checked_at ? formatTime(status.runtime.unlock.checked_at) : '-' }}
+            <template v-if="status?.runtime?.unlock?.last_refresh_result"> · {{ status.runtime.unlock.last_refresh_result }}</template>
+          </span>
+        </div>
+      </div>
+
       <!-- Multi-Slot Live WARP Tunnel Pool (sorted by real-time latency) -->
       <div class="card">
         <div class="flex between wrap gap-2" style="margin-bottom:10px;">
@@ -1307,6 +1450,50 @@ function egressLabel(mode: string) {
                 <textarea class="input mono" rows="5" v-model="exemptText" placeholder="162.159.198.2"></textarea>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Card 5: Streaming & AI Unlock Monitor Policy -->
+        <div class="card">
+          <div class="flex between wrap gap-2" style="margin-bottom:10px;">
+            <div>
+              <strong>5. 流媒体 / AI 解锁监控与自动重获取 WARP 出口策略</strong>
+              <div class="muted" style="font-size:12px;">支持关闭功能、自由多选必须解锁的服务；连续失败达到阈值后按「备用实时槽位 → 异地节点轮换 → 可选免费账号重注册」自动切换出口。</div>
+            </div>
+            <button class="btn btn-sm btn-primary" @click="runUnlockCheck(true)">立即检测</button>
+          </div>
+          <div class="flex gap-3 wrap" style="margin-bottom:10px;">
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" /> 启用解锁检测监控总开关</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_refresh" /> 解锁失效自动重新获取 WARP 出口</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_reregister" /> 节点轮换均失效时自动重注册免费 WARP 账号</label>
+          </div>
+          <div class="form-row">
+            <label>自定义多选：必须保障解锁的服务（点击勾选）</label>
+            <div class="flex gap-2 wrap">
+              <label
+                v-for="svc in unlockServiceList"
+                :key="svc.id"
+                class="badge"
+                :class="(sysConfig.scanner.unlock_monitor.required_services || []).includes(svc.id) ? 'badge-blue' : 'badge-muted'"
+                style="cursor:pointer;padding:5px 10px;"
+              >
+                <input type="checkbox" :value="svc.id" v-model="sysConfig.scanner.unlock_monitor.required_services" />
+                {{ svc.name }} ({{ svc.cat }})
+              </label>
+            </div>
+          </div>
+          <div class="form-grid-3">
+            <div class="form-row"><label>定时检测间隔 (分钟, ≥5)</label><input class="input" type="number" min="5" v-model.number="sysConfig.scanner.unlock_monitor.interval_min" /></div>
+            <div class="form-row"><label>触发重新获取条件</label>
+              <select class="input" v-model="sysConfig.scanner.unlock_monitor.trigger_mode">
+                <option value="any">任一必选服务失效即触发</option>
+                <option value="all">全部必选服务均失效才触发</option>
+              </select>
+            </div>
+            <div class="form-row"><label>连续失效阈值 (次)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.fail_threshold" /></div>
+            <div class="form-row"><label>自动重获取冷却 (分钟)</label><input class="input" type="number" min="3" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
+            <div class="form-row"><label>单轮轮换试探上限 (1~6)</label><input class="input" type="number" min="1" max="6" v-model.number="sysConfig.scanner.unlock_monitor.max_refresh_attempts" /></div>
+            <div class="form-row"><label>单服务 HTTP 超时 (秒)</label><input class="input" type="number" min="3" max="20" v-model.number="sysConfig.scanner.unlock_monitor.timeout_sec" /></div>
           </div>
         </div>
       </div>

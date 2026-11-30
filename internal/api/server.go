@@ -135,6 +135,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/scanner/lists/clear", auth(s.handleClearScannerLists))
 	mux.HandleFunc("POST /api/scanner/post-speedtest", auth(s.handlePostPoolSpeedTest))
 	mux.HandleFunc("GET /api/switch-events", auth(s.handleSwitchEvents))
+	mux.HandleFunc("GET /api/unlock/status", auth(s.handleUnlockStatus))
+	mux.HandleFunc("POST /api/unlock/check", auth(s.handleUnlockCheck))
+	mux.HandleFunc("POST /api/unlock/refresh", auth(s.handleUnlockRefresh))
 
 	mux.HandleFunc("GET /api/outbounds", auth(s.handleListOutbounds))
 	mux.HandleFunc("POST /api/outbounds", auth(s.handleCreateOutbound))
@@ -442,6 +445,41 @@ func (s *Server) handleWarpSpeedtest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "speed_mbps": mbps})
+}
+
+func (s *Server) handleUnlockStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.monitor.UnlockSnapshot())
+}
+
+func (s *Server) handleUnlockCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CheckAll    *bool `json:"check_all"`
+		AutoRefresh bool  `json:"auto_refresh"`
+	}
+	_ = readJSON(r, &req)
+	checkAll := true
+	if req.CheckAll != nil {
+		checkAll = *req.CheckAll
+	}
+	rep := s.monitor.RunUnlockCheck(r.Context(), checkAll, req.AutoRefresh)
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) handleUnlockRefresh(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reregister *bool `json:"reregister"`
+	}
+	_ = readJSON(r, &req)
+	allowReg := s.cfg.Snapshot().Scanner.UnlockMonitor.AutoReregister
+	if req.Reregister != nil {
+		allowReg = *req.Reregister
+	}
+	ok, msg := s.monitor.RefreshWARPExitForUnlock(r.Context(), "Manual WARP exit refresh from Web UI / API", allowReg)
+	writeJSON(w, 200, map[string]any{
+		"ok":      ok,
+		"message": msg,
+		"unlock":  s.monitor.UnlockSnapshot(),
+	})
 }
 
 func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
@@ -1319,7 +1357,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
-		incoming.Scanner.SchemaVersion = 3
+		incoming.Scanner.SchemaVersion = 4
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {

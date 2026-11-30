@@ -72,8 +72,8 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 3 {
-		t.Fatalf("expected migrated schema_version=3, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 4 {
+		t.Fatalf("expected migrated schema_version=4, got %d", cfg.Scanner.SchemaVersion)
 	}
 	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
 		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
@@ -82,6 +82,29 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 {
 		t.Fatalf("v1.3 egress/slots defaults not set: egress=%s slots=%d",
 			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots)
+	}
+	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 {
+		t.Fatalf("v1.4 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
+	}
+
+	// Ensure user can toggle UnlockMonitor off and pick custom services without being overwritten.
+	if err := cfg.Update(func(c *AppConfig) error {
+		c.Scanner.UnlockMonitor.Enabled = false
+		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Scanner.UnlockMonitor.Enabled {
+		t.Fatal("unlock_monitor.enabled=false was overwritten on reload")
+	}
+	wantUnlock := []string{"claude", "youtube", "disney"}
+	if !reflect.DeepEqual(reloaded.Scanner.UnlockMonitor.RequiredServices, wantUnlock) {
+		t.Fatalf("required_services mismatch: got %v, want %v", reloaded.Scanner.UnlockMonitor.RequiredServices, wantUnlock)
 	}
 	if cfg.Scanner.MaxLatencyMs != 420 || cfg.Scanner.Concurrency != 20 || cfg.Scanner.HealthFailures != 4 {
 		t.Fatalf("legacy scanner fields not migrated cleanly: lat=%d conc=%d fail=%d",

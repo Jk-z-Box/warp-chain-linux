@@ -100,6 +100,11 @@ cmd_status() {
       "$(jq -r '.pool.healthy_pool_count // 0' "$STATE_FILE")" \
       "$(jq -r '.pool.pool_target_size // 10' "$STATE_FILE")" \
       "$(jq -r '.pool.cooldown_pool_count // 0' "$STATE_FILE")"
+    printf "  解锁监控   : 启用=%s | 必选=%s | 达标=%s | [%s]\n" \
+      "$(jq -r '.scanner.unlock_monitor.enabled // true' "$CONFIG_FILE")" \
+      "$(jq -r '(.scanner.unlock_monitor.required_services // []) | join(",")' "$CONFIG_FILE")" \
+      "$(jq -r '.unlock.required_passed // false' "$STATE_FILE")" \
+      "$(jq -r '[.unlock.services[]? | "\(.id)=\(.status)"] | join(" ")' "$STATE_FILE")"
     printf "  优选扫描   : running=%s | 今日次数=%s | phase=%s\n" \
       "$(jq -r '.scan.running' "$STATE_FILE")" \
       "$(jq -r '.scan.scans_today' "$STATE_FILE")" \
