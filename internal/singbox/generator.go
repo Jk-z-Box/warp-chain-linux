@@ -143,10 +143,19 @@ func BuildConfig(
 	var sbInbounds []any
 	sbRules := []any{
 		map[string]any{"action": "sniff"},
+	}
+	if cfg.Warp.HostEgressEnabled {
+		sbRules = append(sbRules, map[string]any{
+			"inbound":  []string{"host-egress-in"},
+			"protocol": "dns",
+			"action":   "hijack-dns",
+		})
+	}
+	sbRules = append(sbRules,
 		map[string]any{"ip_is_private": true, "outbound": "direct"},
 		map[string]any{"ip_cidr": []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"}, "outbound": "direct"},
 		map[string]any{"domain_suffix": []string{"ts.net", "local", "lan", "arpa"}, "outbound": "direct"},
-	}
+	)
 
 	for _, in := range inbounds {
 		if !in.Enabled {
@@ -259,7 +268,7 @@ func BuildConfig(
 				"detour": "warp-transport",
 			},
 			map[string]any{
-				"type":   "udp",
+				"type":   "https",
 				"tag":    "dns-warp-v6",
 				"server": "2606:4700:4700::1111",
 				"detour": "warp-transport",

@@ -340,8 +340,8 @@ func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []str
 	return results
 }
 
-func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer int, timeout time.Duration, cache *dohResolverCache) StackUnlockResult {
-	res := StackUnlockResult{Status: "error"}
+func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer int, timeout time.Duration, cache *dohResolverCache) (res StackUnlockResult) {
+	res = StackUnlockResult{Status: "error"}
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
