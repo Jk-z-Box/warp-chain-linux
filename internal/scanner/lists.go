@@ -284,6 +284,9 @@ func (m *Monitor) OnEgressConfigUpdated(ctx context.Context, egressChanged bool)
 	if m.usque.HasAnyAccount() {
 		m.ReconcilePoolSlots(ctx)
 	}
+	if err := m.SyncHostEgress(ctx); err != nil {
+		m.bus.Warnf("scanner", "Host egress sync warning: %v", err)
+	}
 	m.PersistState()
 }
 

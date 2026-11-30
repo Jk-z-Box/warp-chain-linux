@@ -21,6 +21,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"golang.org/x/net/proxy"
 )
 
@@ -154,6 +155,7 @@ func RunWarpscoutScanWithOpts(
 	accPath := filepath.Join(workDir, "warpscout-account.json")
 	if _, err := os.Stat(accPath); os.IsNotExist(err) {
 		regCmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, "register")
+		sysnet.ConfigureBypassCmd(regCmd)
 		regCmd.Dir = workDir
 		if cfg.Network.BootstrapProxy != "" {
 			regCmd.Env = append(os.Environ(),
@@ -199,6 +201,7 @@ func RunWarpscoutScanWithOpts(
 	}
 
 	cmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, args...)
+	sysnet.ConfigureBypassCmd(cmd)
 	cmd.Dir = workDir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -308,6 +311,7 @@ func FindWorkingSNI(ctx context.Context, cfg config.ConfigData, proto string) (s
 	workDir := filepath.Join(cfg.Paths.DataDir, "warpscout")
 	_ = os.MkdirAll(workDir, 0755)
 	cmd := exec.CommandContext(ctx, cfg.Paths.WarpscoutBin, "find-sni", "-p", proto)
+	sysnet.ConfigureBypassCmd(cmd)
 	cmd.Dir = workDir
 	out, err := cmd.CombinedOutput()
 	txt := string(out)
@@ -330,7 +334,7 @@ func FindWorkingSNI(ctx context.Context, cfg config.ConfigData, proto string) (s
 func ProbeTCP1RTT(ctx context.Context, ip string, port int, timeout time.Duration) (float64, error) {
 	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	start := time.Now()
-	d := &net.Dialer{Timeout: timeout}
+	d := &net.Dialer{Timeout: timeout, Control: sysnet.BypassDialerControl}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 0, err
@@ -344,7 +348,7 @@ func ProbeTCP1RTT(ctx context.Context, ip string, port int, timeout time.Duratio
 func ProbeTLSHandshake(ctx context.Context, ip string, port int, sni string, timeout time.Duration) (float64, error) {
 	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	start := time.Now()
-	d := &net.Dialer{Timeout: timeout}
+	d := &net.Dialer{Timeout: timeout, Control: sysnet.BypassDialerControl}
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 0, err

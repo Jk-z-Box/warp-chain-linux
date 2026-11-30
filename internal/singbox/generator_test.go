@@ -95,6 +95,22 @@ func TestBuildConfigWithRealSingBoxCheck(t *testing.T) {
 			t.Fatalf("sing-box check (%s) failed: %v\n%s\nConfig:\n%s", egress, err, string(out), string(b))
 		}
 	}
+
+	snapTun := cfg.Snapshot()
+	snapTun.Warp.HostEgressEnabled = true
+	snapTun.Warp.EgressIPMode = "dual"
+	docTun, err := BuildConfig(snapTun, inbounds, outbounds, groups, "warp-slot-1")
+	if err != nil {
+		t.Fatalf("BuildConfig(host_egress=true): %v", err)
+	}
+	bTun, _ := json.MarshalIndent(docTun, "", "  ")
+	cfgTunPath := filepath.Join(tmpDir, "sing-box-host-egress.json")
+	if err := os.WriteFile(cfgTunPath, bTun, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(singboxBin, "check", "-c", cfgTunPath).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check (host_egress=true) failed: %v\n%s\nConfig:\n%s", err, string(out), string(bTun))
+	}
 }
 
 func TestParseURIsAndShareLinks(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"golang.org/x/net/proxy"
 )
 
@@ -176,6 +177,12 @@ func NewHTTPClient(socksAddr, bootstrapProxy string, timeout time.Duration) *htt
 		if pu, err := url.Parse(bootstrapProxy); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
 		}
+	} else {
+		baseDialer := &net.Dialer{
+			Timeout: timeout,
+			Control: sysnet.BypassDialerControl,
+		}
+		tr.DialContext = baseDialer.DialContext
 	}
 	return &http.Client{
 		Timeout:   timeout,

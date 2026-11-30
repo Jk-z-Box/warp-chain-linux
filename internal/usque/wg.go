@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 )
 
 const DefaultWARPWGPeerPubKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -131,6 +133,7 @@ func (m *Manager) RegisterWG(ctx context.Context) (*WGAccountConfig, error) {
 	}
 
 	cmd := exec.CommandContext(ctx, snap.Paths.WarpscoutBin, "register")
+	sysnet.ConfigureBypassCmd(cmd)
 	cmd.Dir = workDir
 	if snap.Network.BootstrapProxy != "" {
 		cmd.Env = append(os.Environ(),
@@ -313,9 +316,15 @@ func BuildWGSlotConfig(slotPort int, ep store.Endpoint, acc WGAccountConfig, mtu
 				"peers":       []any{peer},
 			},
 		},
-		"route": map[string]any{
-			"default_domain_resolver": dnsFinal,
-			"final":                   "wg-out",
-		},
+		"route": func() map[string]any {
+			rt := map[string]any{
+				"default_domain_resolver": dnsFinal,
+				"final":                   "wg-out",
+			}
+			if runtime.GOOS == "linux" {
+				rt["default_mark"] = sysnet.HostEgressMark
+			}
+			return rt
+		}(),
 	}
 }

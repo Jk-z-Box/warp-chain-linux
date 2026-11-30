@@ -374,6 +374,7 @@ async function reconcileSlots() {
 }
 
 const unlockRefreshAllowReg = ref(false)
+const hostEgressBusy = ref(false)
 const unlockServiceList = [
   { id: 'chatgpt', name: 'ChatGPT / OpenAI', cat: 'AI' },
   { id: 'claude', name: 'Claude', cat: 'AI' },
@@ -399,6 +400,46 @@ async function persistUnlockConfig(msg: string) {
 async function toggleUnlockEnabled() {
   if (!sysConfig.value?.scanner?.unlock_monitor) return
   await persistUnlockConfig(sysConfig.value.scanner.unlock_monitor.enabled ? '已开启流媒体/AI解锁定时监控' : '已关闭流媒体/AI解锁定时监控')
+}
+
+async function changeStackPolicy() {
+  if (!sysConfig.value?.scanner?.unlock_monitor) return
+  const labels: Record<string, string> = {
+    either: 'IPv4 / IPv6 任一达标即可',
+    both: 'IPv4 + IPv6 双栈同时达标',
+    ipv4: '仅要求 IPv4 达标',
+    ipv6: '仅要求 IPv6 达标',
+  }
+  const p = sysConfig.value.scanner.unlock_monitor.stack_policy || 'either'
+  await persistUnlockConfig(`已切换双栈解锁判定策略：${labels[p] || p}`)
+}
+
+async function toggleHostEgress() {
+  if (hostEgressBusy.value) return
+  const next = !status.value?.runtime?.host_egress_enabled
+  hostEgressBusy.value = true
+  try {
+    notify(next ? '正在开启 VPS 宿主机默认双栈 WARP 出口 (自动绕过 Tailscale/局域网)...' : '正在关闭宿主机默认 WARP 出口并清理策略路由...')
+    const res = await api<any>('/api/warp/host-egress', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: next }),
+    })
+    if (status.value?.runtime) {
+      status.value.runtime.host_egress_enabled = !!res.host_egress_enabled
+      status.value.runtime.host_egress_active = !!res.host_egress_active
+    }
+    if (sysConfig.value?.warp) {
+      sysConfig.value.warp.host_egress_enabled = !!res.host_egress_enabled
+    }
+    notify(res.host_egress_enabled
+      ? (res.host_egress_active ? '已开启 VPS 宿主机默认 WARP 双栈出口 (warp0)' : '已启用宿主机默认出口，等待 WARP 槽位就绪后自动激活')
+      : '已关闭宿主机默认 WARP 出口，宿主机已恢复原默认路由')
+    await loadAll()
+  } catch (e: any) {
+    notify(`切换宿主机默认出口失败: ${e.message}`)
+  } finally {
+    hostEgressBusy.value = false
+  }
 }
 
 async function toggleUnlockRequired(id: string) {
@@ -438,7 +479,7 @@ async function refreshUnlockExit() {
 
 function unlockBadge(st: string) {
   if (st === 'unlocked') return 'badge-green'
-  if (st === 'originals_only') return 'badge-amber'
+  if (st === 'originals_only' || st === 'partial') return 'badge-amber'
   if (st === 'blocked' || st === 'error') return 'badge-red'
   return 'badge-muted'
 }
@@ -446,10 +487,23 @@ function unlockBadge(st: string) {
 function unlockStatusLabel(s: any) {
   const reg = s.region ? ` (${s.region})` : ''
   if (s.status === 'unlocked') return `已解锁${reg}`
+  if (s.status === 'partial') return '仅单栈解锁'
   if (s.status === 'originals_only') return `仅自制剧${reg}`
   if (s.status === 'blocked') return `受限${reg}`
+  if (s.status === 'unsupported') return '无记录'
   if (s.status === 'error') return '超时/错误'
   return '未检测'
+}
+
+function stackPillText(prefix: string, st: any) {
+  if (!st || !st.status || st.status === 'untested') return `${prefix}:未测`
+  const reg = st.region ? ` ${st.region}` : ''
+  if (st.status === 'unlocked') return `${prefix}:解锁${reg}`
+  if (st.status === 'originals_only') return `${prefix}:自制${reg}`
+  if (st.status === 'blocked') return `${prefix}:受限${reg}`
+  if (st.status === 'unsupported') return `${prefix}:无记录`
+  if (st.status === 'error') return `${prefix}:超时`
+  return `${prefix}:未测`
 }
 
 async function pruneEndpoints() {
@@ -996,8 +1050,25 @@ function egressLabel(mode: string) {
           <div class="mono break-all" style="font-size:13px;font-weight:600;margin:6px 0 2px;">
             v4: {{ status?.runtime?.exit_ipv4 || status?.runtime?.exit_ip || '探测中...' }}
           </div>
-          <div class="mono break-all muted" style="font-size:12px;">
+          <div class="mono break-all muted" style="font-size:12px;margin-bottom:8px;">
             v6: {{ status?.runtime?.exit_ipv6 || (sysConfig?.warp?.egress_ip_mode==='ipv4' ? '已禁用(仅v4)' : '探测中...') }}
+          </div>
+          <div class="flex between wrap gap-2" style="padding-top:6px;border-top:1px solid var(--border);">
+            <span
+              class="badge"
+              :class="status?.runtime?.host_egress_active ? 'badge-green' : (status?.runtime?.host_egress_enabled ? 'badge-amber' : 'badge-muted')"
+              title="自动绕过 Tailscale、SSH 入站回程、局域网与本地回环，仅接管宿主机默认外网出口"
+            >
+              {{ status?.runtime?.host_egress_active ? '宿主机出口: warp0 接管中' : (status?.runtime?.host_egress_enabled ? '宿主机出口: 待激活' : '宿主机出口: 关闭') }}
+            </span>
+            <button
+              class="btn btn-sm"
+              :class="status?.runtime?.host_egress_enabled ? 'btn-danger' : 'btn-primary'"
+              :disabled="hostEgressBusy"
+              @click="toggleHostEgress"
+            >
+              {{ hostEgressBusy ? '切换中...' : (status?.runtime?.host_egress_enabled ? '关闭宿主机默认出口' : '设为 VPS 默认出口') }}
+            </button>
           </div>
         </div>
 
@@ -1018,11 +1089,23 @@ function egressLabel(mode: string) {
       <div class="card">
         <div class="flex between wrap gap-2" style="margin-bottom:10px;">
           <div class="flex gap-2 wrap">
-            <strong>流媒体 / AI 服务解锁监控</strong>
+            <strong>流媒体 / AI 服务解锁监控（IPv4 + IPv6 双栈独立探测）</strong>
             <label v-if="sysConfig?.scanner?.unlock_monitor" class="badge" :class="sysConfig.scanner.unlock_monitor.enabled ? 'badge-green' : 'badge-muted'" style="cursor:pointer;">
               <input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" @change="toggleUnlockEnabled" />
               {{ sysConfig.scanner.unlock_monitor.enabled ? '已启用定时监控' : '定时监控已关闭' }}
             </label>
+            <select
+              v-if="sysConfig?.scanner?.unlock_monitor"
+              class="input"
+              style="width:auto;padding:2px 8px;font-size:12px;height:26px;"
+              v-model="sysConfig.scanner.unlock_monitor.stack_policy"
+              @change="changeStackPolicy"
+            >
+              <option value="either">双栈任一达标即可</option>
+              <option value="both">要求双栈同时达标</option>
+              <option value="ipv4">仅要求 IPv4 达标</option>
+              <option value="ipv6">仅要求 IPv6 达标</option>
+            </select>
             <span v-if="status?.runtime?.unlock?.checked_at" class="badge" :class="status.runtime.unlock.required_passed ? 'badge-green' : 'badge-amber'">
               {{ status.runtime.unlock.required_passed ? '必选服务已达标' : `未达标 (连续 ${status.runtime.unlock.fail_streak} 次)` }}
             </span>
@@ -1047,12 +1130,20 @@ function egressLabel(mode: string) {
             style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;min-width:0;"
             :style="{ borderColor: isUnlockRequired(s.id) ? 'rgba(56,189,248,0.45)' : 'var(--border)' }"
           >
-            <div class="flex between gap-2" style="margin-bottom:4px;">
+            <div class="flex between gap-2" style="margin-bottom:6px;">
               <strong style="font-size:13px;">{{ s.name }}</strong>
               <span class="badge" :class="unlockBadge(s.status)">{{ unlockStatusLabel(s) }}</span>
             </div>
+            <div class="flex gap-2 wrap" style="margin-bottom:6px;">
+              <span class="badge" style="font-size:10px;padding:2px 6px;" :class="unlockBadge(s.ipv4?.status)" :title="s.ipv4?.detail || ''">
+                {{ stackPillText('v4', s.ipv4) }}
+              </span>
+              <span class="badge" style="font-size:10px;padding:2px 6px;" :class="unlockBadge(s.ipv6?.status)" :title="s.ipv6?.detail || ''">
+                {{ stackPillText('v6', s.ipv6) }}
+              </span>
+            </div>
             <div class="flex between gap-2">
-              <span class="muted ellipsis" style="font-size:11px;max-width:145px;" :title="s.detail">{{ s.detail || (s.category==='ai' ? 'AI 服务' : '流媒体') }}</span>
+              <span class="muted ellipsis" style="font-size:11px;max-width:130px;" :title="s.detail">{{ s.latency_ms ? `${s.latency_ms}ms` : (s.category==='ai' ? 'AI 服务' : '流媒体') }}</span>
               <button
                 class="btn btn-sm"
                 style="padding:2px 7px;font-size:11px;"
@@ -1373,6 +1464,12 @@ function egressLabel(mode: string) {
                 </div>
               </div>
             </div>
+            <div style="margin-top:8px;">
+              <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+                <input type="checkbox" v-model="sysConfig.warp.host_egress_enabled" />
+                将 WARP 双栈出口设为 VPS 宿主机默认出口（<span class="mono">warp0</span> 策略路由，自动绕过 Tailscale / SSH 回程 / 局域网 / 其他网卡）
+              </label>
+            </div>
           </div>
 
           <!-- Card 2: Pool & Latency Thresholds -->
@@ -1483,6 +1580,14 @@ function egressLabel(mode: string) {
             </div>
           </div>
           <div class="form-grid-3">
+            <div class="form-row"><label>双栈解锁判定策略</label>
+              <select class="input" v-model="sysConfig.scanner.unlock_monitor.stack_policy">
+                <option value="either">IPv4 / IPv6 任一达标即可</option>
+                <option value="both">要求 IPv4 + IPv6 双栈同时达标</option>
+                <option value="ipv4">仅要求 IPv4 达标</option>
+                <option value="ipv6">仅要求 IPv6 达标</option>
+              </select>
+            </div>
             <div class="form-row"><label>定时检测间隔 (分钟, ≥5)</label><input class="input" type="number" min="5" v-model.number="sysConfig.scanner.unlock_monitor.interval_min" /></div>
             <div class="form-row"><label>触发重新获取条件</label>
               <select class="input" v-model="sysConfig.scanner.unlock_monitor.trigger_mode">

@@ -18,10 +18,11 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/scanner"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/singbox"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
-var Version = "v1.4.1"
+var Version = "v1.5.0"
 
 func main() {
 	cfgPath := flag.String("config", config.DefaultConfigPath, "Path to config.json")
@@ -69,6 +70,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	// Clear any stale host policy routing rules from an unclean shutdown before bringing up tunnels.
+	_ = sysnet.CleanupHostEgress()
+
 	// Ensure sing-box is up with initial config (even before WARP register if inbounds exist)
 	if err := sb.GenerateAndApply(ctx, "warp-slot-1"); err != nil {
 		bus.Warnf("singbox", "Initial sing-box start warning: %v", err)
@@ -91,6 +95,7 @@ func main() {
 
 	<-ctx.Done()
 	bus.Infof("core", "Shutting down...")
+	_ = sysnet.CleanupHostEgress()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer shutCancel()
 	if err := httpSrv.Shutdown(shutCtx); err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/logbus"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 )
 
 // AccountConfig matches Diniboy1123/usque/config/config.go JSON structure.
@@ -168,6 +169,7 @@ func (m *Manager) Register(ctx context.Context, jwt, deviceName string) (*Accoun
 	}
 
 	cmd := exec.CommandContext(ctx, snap.Paths.UsqueBin, args...)
+	sysnet.ConfigureBypassCmd(cmd)
 	env := os.Environ()
 	if snap.Network.BootstrapProxy != "" {
 		env = append(env,
@@ -533,6 +535,7 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(runCtx, binPath, args...)
+	sysnet.ConfigureBypassCmd(cmd)
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 

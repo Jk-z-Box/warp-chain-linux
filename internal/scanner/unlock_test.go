@@ -75,4 +75,38 @@ func TestEvaluateUnlockRequirement(t *testing.T) {
 	if !okAll {
 		t.Fatal("expected trigger_mode=all to pass when at least one required service unlocks")
 	}
+
+	// Dual-stack policies
+	dualSvcs := []ServiceUnlockResult{
+		{
+			ID:     "gemini",
+			Status: "unlocked",
+			IPv4:   StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "NL"},
+			IPv6:   StackUnlockResult{Status: "blocked", Unlocked: false, Region: "IR"},
+		},
+	}
+	if ok, _ := EvaluateUnlockRequirement(dualSvcs, config.UnlockMonitorConfig{
+		RequiredServices: []string{"gemini"},
+		StackPolicy:      "either",
+	}); !ok {
+		t.Fatal("stack_policy=either should pass when v4 unlocked and v6 blocked")
+	}
+	if ok, _ := EvaluateUnlockRequirement(dualSvcs, config.UnlockMonitorConfig{
+		RequiredServices: []string{"gemini"},
+		StackPolicy:      "both",
+	}); ok {
+		t.Fatal("stack_policy=both should fail when v6 blocked")
+	}
+	if ok, _ := EvaluateUnlockRequirement(dualSvcs, config.UnlockMonitorConfig{
+		RequiredServices: []string{"gemini"},
+		StackPolicy:      "ipv4",
+	}); !ok {
+		t.Fatal("stack_policy=ipv4 should pass when v4 unlocked")
+	}
+	if ok, _ := EvaluateUnlockRequirement(dualSvcs, config.UnlockMonitorConfig{
+		RequiredServices: []string{"gemini"},
+		StackPolicy:      "ipv6",
+	}); ok {
+		t.Fatal("stack_policy=ipv6 should fail when v6 blocked")
+	}
 }

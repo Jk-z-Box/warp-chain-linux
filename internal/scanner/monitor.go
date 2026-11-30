@@ -60,11 +60,13 @@ type RuntimeState struct {
 	WARPRegistered bool             `json:"warp_registered"`
 	WGRegistered   bool             `json:"wg_registered"`
 	ExitIP         string           `json:"exit_ip"`
-	ExitIPv4       string           `json:"exit_ipv4"`
-	ExitIPv6       string           `json:"exit_ipv6"`
-	ExitCountry    string           `json:"exit_country"`
-	Colo           string           `json:"colo"`
-	Unlock         UnlockReport     `json:"unlock"`
+	ExitIPv4          string           `json:"exit_ipv4"`
+	ExitIPv6          string           `json:"exit_ipv6"`
+	ExitCountry       string           `json:"exit_country"`
+	Colo              string           `json:"colo"`
+	HostEgressEnabled bool             `json:"host_egress_enabled"`
+	HostEgressActive  bool             `json:"host_egress_active"`
+	Unlock            UnlockReport     `json:"unlock"`
 }
 
 type Monitor struct {
@@ -74,6 +76,7 @@ type Monitor struct {
 	reconcileMu  sync.Mutex
 	unlockMu     sync.Mutex
 	unlockOpMu   sync.Mutex
+	hostEgressMu sync.Mutex
 	cfg          *config.AppConfig
 	store        *store.Store
 	usque        *usque.Manager
@@ -102,6 +105,7 @@ type Monitor struct {
 	lastBlacklistAt     time.Time
 	lastStackCheckAt    time.Time
 	lastExitProbeAt     time.Time
+	lastHostEgressAt    time.Time
 	lastUnlockAt        time.Time
 	lastUnlockRefreshAt time.Time
 	startedAt           time.Time
@@ -282,6 +286,9 @@ func (m *Monitor) loop(ctx context.Context) {
 			m.bus.Warnf("scanner", "Initial tunnel bootstrap deferred: %v", err)
 		}
 	}
+	if err := m.SyncHostEgress(ctx); err != nil {
+		m.bus.Warnf("scanner", "Host egress sync warning: %v", err)
+	}
 	m.PersistState()
 
 	tick := time.NewTicker(2 * time.Second)
@@ -296,6 +303,15 @@ func (m *Monitor) loop(ctx context.Context) {
 			hasAcc := m.usque.HasAnyAccount()
 			if hasAcc && m.usque.PrimaryInfo() == nil {
 				_ = m.BootstrapInitialTunnel(ctx)
+			}
+
+			if now.Sub(m.lastHostEgressAt) >= 60*time.Second {
+				m.lastHostEgressAt = now
+				if snap.Warp.HostEgressEnabled && !sysnet.HostEgressActive() && m.usque.PrimaryInfo() != nil {
+					if err := m.SyncHostEgress(ctx); err != nil {
+						m.bus.Warnf("scanner", "Host egress sync warning: %v", err)
+					}
+				}
 			}
 
 			hasV4, hasV6 := m.stackFlags()
@@ -1786,23 +1802,52 @@ func (m *Monitor) State() RuntimeState {
 	_, _, _, poolStats := m.PoolSnapshot()
 
 	return RuntimeState{
-		UpdatedAt:      time.Now().Unix(),
-		Version:        m.version,
-		Singbox:        m.singbox.Status(),
-		Slots:          slots,
-		ActiveEP:       activeEP,
-		StandbyEP:      standbyEP,
-		Pool:           poolStats,
-		Scan:           scan,
-		WARPRegistered: m.usque.HasAccount(),
-		WGRegistered:   m.usque.HasWGAccount(),
-		ExitIP:         exitIP,
-		ExitIPv4:       exitIPv4,
-		ExitIPv6:       exitIPv6,
-		ExitCountry:    exitCountry,
-		Colo:           colo,
-		Unlock:         m.UnlockSnapshot(),
+		UpdatedAt:         time.Now().Unix(),
+		Version:           m.version,
+		Singbox:           m.singbox.Status(),
+		Slots:             slots,
+		ActiveEP:          activeEP,
+		StandbyEP:         standbyEP,
+		Pool:              poolStats,
+		Scan:              scan,
+		WARPRegistered:    m.usque.HasAccount(),
+		WGRegistered:      m.usque.HasWGAccount(),
+		ExitIP:            exitIP,
+		ExitIPv4:          exitIPv4,
+		ExitIPv6:          exitIPv6,
+		ExitCountry:       exitCountry,
+		Colo:              colo,
+		HostEgressEnabled: snap.Warp.HostEgressEnabled,
+		HostEgressActive:  sysnet.HostEgressActive(),
+		Unlock:            m.UnlockSnapshot(),
 	}
+}
+
+// SyncHostEgress aligns Linux policy routing (table 51888 -> warp0) with warp.host_egress_enabled.
+// Policy routing is only activated once at least one WARP slot is ready so host networking is never blackholed.
+func (m *Monitor) SyncHostEgress(ctx context.Context) error {
+	m.hostEgressMu.Lock()
+	defer m.hostEgressMu.Unlock()
+
+	snap := m.cfg.Snapshot()
+	if !snap.Warp.HostEgressEnabled {
+		if err := sysnet.CleanupHostEgress(); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	p := m.usque.PrimaryInfo()
+	if p == nil || p.State != usque.SlotReady {
+		// Ensure we don't leave a blackhole default route if no WARP slot is ready yet.
+		return nil
+	}
+	if err := sysnet.ApplyHostEgress(ctx, snap.Warp.EgressIPMode); err != nil {
+		return err
+	}
+	m.bus.Infof("core", "VPS host default dual-stack egress via %s enabled (egress=%s, Tailscale/LAN/host-IPs bypassed)",
+		sysnet.HostEgressIface, snap.Warp.EgressIPMode)
+	return nil
 }
 
 func (m *Monitor) PersistState() {

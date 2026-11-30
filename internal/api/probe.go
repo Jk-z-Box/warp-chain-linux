@@ -17,6 +17,7 @@ import (
 	"github.com/Jk-z-Box/warp-chain-linux/internal/scanner"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/singbox"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"golang.org/x/net/proxy"
 )
 
@@ -130,6 +131,7 @@ func testOutboundViaEphemeralSingbox(
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, cfg.Paths.SingboxBin, "run", "-c", cfgPath)
+	sysnet.ConfigureBypassCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return 0, "", "", err
 	}

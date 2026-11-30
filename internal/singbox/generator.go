@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 )
 
 func BuildConfig(
@@ -218,6 +220,36 @@ func BuildConfig(
 		})
 	}
 
+	if cfg.Warp.HostEgressEnabled {
+		var tunAddrs []string
+		switch cfg.Warp.EgressIPMode {
+		case "ipv4":
+			tunAddrs = []string{sysnet.HostEgressIPv4CIDR}
+		case "ipv6":
+			tunAddrs = []string{sysnet.HostEgressIPv6CIDR}
+		default:
+			tunAddrs = []string{sysnet.HostEgressIPv4CIDR, sysnet.HostEgressIPv6CIDR}
+		}
+		mtu := cfg.Warp.MTU
+		if mtu <= 0 {
+			mtu = 1280
+		}
+		sbInbounds = append(sbInbounds, map[string]any{
+			"type":           "tun",
+			"tag":            "host-egress-in",
+			"interface_name": sysnet.HostEgressIface,
+			"address":        tunAddrs,
+			"mtu":            mtu,
+			"auto_route":     false,
+			"strict_route":   false,
+			"stack":          "gvisor",
+		})
+		sbRules = append(sbRules, map[string]any{
+			"inbound":  []string{"host-egress-in"},
+			"outbound": "warp-transport",
+		})
+	}
+
 	dnsCfg := map[string]any{
 		"servers": []any{
 			map[string]any{
@@ -255,6 +287,15 @@ func BuildConfig(
 		defaultResolver = "dns-warp-v6"
 	}
 
+	routeCfg := map[string]any{
+		"default_domain_resolver": defaultResolver,
+		"rules":                   sbRules,
+		"final":                   "warp-transport",
+	}
+	if runtime.GOOS == "linux" {
+		routeCfg["default_mark"] = sysnet.HostEgressMark
+	}
+
 	doc := map[string]any{
 		"log": map[string]any{
 			"level":     "info",
@@ -263,11 +304,7 @@ func BuildConfig(
 		"dns":       dnsCfg,
 		"inbounds":  sbInbounds,
 		"outbounds": sbOutbounds,
-		"route": map[string]any{
-			"default_domain_resolver": defaultResolver,
-			"rules":                   sbRules,
-			"final":                   "warp-transport",
-		},
+		"route":     routeCfg,
 		"experimental": map[string]any{
 			"cache_file": map[string]any{
 				"enabled": true,

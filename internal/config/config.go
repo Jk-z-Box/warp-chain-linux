@@ -42,21 +42,22 @@ type PathsConfig struct {
 }
 
 type WarpConfig struct {
-	IPMode         string `json:"ip_mode"`          // auto | ipv4 | ipv6 | dual
-	EgressIPMode   string `json:"egress_ip_mode"`   // dual (default) | ipv4 | ipv6
-	TransportPref  string `json:"transport_pref"`   // auto | wg | masque | h3 | h2
-	DefaultSNI     string `json:"default_sni"`
-	MTU            int    `json:"mtu"`
-	WGMTU          int    `json:"wg_mtu"`
-	WGReserved     []int  `json:"wg_reserved"`
-	UDPTimeoutSec  int    `json:"udp_timeout_sec"`
-	ActiveSlots    int    `json:"active_slots"`     // 2..10 live pool slots + 1 staging (10801..10811)
-	BaseSlotPort   int    `json:"base_slot_port"`   // default 10801
-	ClashAPIPort   int    `json:"clash_api_port"`   // default 9090
-	ClashAPISecret string `json:"clash_api_secret"`
-	LicenseKey     string `json:"license_key"`
-	TeamJWT        string `json:"team_jwt"`
-	TunnelMode     string `json:"tunnel_mode"`      // socks | nativetun
+	IPMode            string `json:"ip_mode"`          // auto | ipv4 | ipv6 | dual
+	EgressIPMode      string `json:"egress_ip_mode"`   // dual (default) | ipv4 | ipv6
+	HostEgressEnabled bool   `json:"host_egress_enabled"`
+	TransportPref     string `json:"transport_pref"`   // auto | wg | masque | h3 | h2
+	DefaultSNI        string `json:"default_sni"`
+	MTU               int    `json:"mtu"`
+	WGMTU             int    `json:"wg_mtu"`
+	WGReserved        []int  `json:"wg_reserved"`
+	UDPTimeoutSec     int    `json:"udp_timeout_sec"`
+	ActiveSlots       int    `json:"active_slots"`     // 2..10 live pool slots + 1 staging (10801..10811)
+	BaseSlotPort      int    `json:"base_slot_port"`   // default 10801
+	ClashAPIPort      int    `json:"clash_api_port"`   // default 9090
+	ClashAPISecret    string `json:"clash_api_secret"`
+	LicenseKey        string `json:"license_key"`
+	TeamJWT           string `json:"team_jwt"`
+	TunnelMode        string `json:"tunnel_mode"`      // socks | nativetun
 }
 
 type ScoreWeightsConfig struct {
@@ -108,6 +109,7 @@ type UnlockMonitorConfig struct {
 	AutoRefresh        bool     `json:"auto_refresh"`
 	AutoReregister     bool     `json:"auto_reregister"`
 	RequiredServices   []string `json:"required_services"`
+	StackPolicy        string   `json:"stack_policy"`         // either (default) | both | ipv4 | ipv6
 	TriggerMode        string   `json:"trigger_mode"`         // any | all
 	FailThreshold      int      `json:"fail_threshold"`       // consecutive failures before refresh
 	RefreshCooldownMin int      `json:"refresh_cooldown_min"` // cooldown between auto refreshes
@@ -243,7 +245,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 4,
+		SchemaVersion: 5,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -337,6 +339,7 @@ func defaultScannerConfig() ScannerConfig {
 			AutoRefresh:        true,
 			AutoReregister:     false,
 			RequiredServices:   []string{"chatgpt", "netflix"},
+			StackPolicy:        "either",
 			TriggerMode:        "any",
 			FailThreshold:      2,
 			RefreshCooldownMin: 15,
@@ -523,6 +526,18 @@ func (c *AppConfig) EnsureDefaults() {
 			sc.UnlockMonitor.MaxRefreshAttempts = 3
 		}
 		sc.SchemaVersion = 4
+	}
+	// Migrate v1.4.x -> v1.5.0 (SchemaVersion < 5): dual-stack unlock stack_policy
+	if sc.SchemaVersion < 5 {
+		if sc.UnlockMonitor.StackPolicy == "" {
+			sc.UnlockMonitor.StackPolicy = "either"
+		}
+		sc.SchemaVersion = 5
+	}
+	switch sc.UnlockMonitor.StackPolicy {
+	case "either", "both", "ipv4", "ipv6":
+	default:
+		sc.UnlockMonitor.StackPolicy = "either"
 	}
 	if sc.UnlockMonitor.IntervalMin < 5 {
 		sc.UnlockMonitor.IntervalMin = 30

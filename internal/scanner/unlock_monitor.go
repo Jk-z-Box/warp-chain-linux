@@ -76,7 +76,7 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	}
 
 	socksAddr := fmt.Sprintf("127.0.0.1:%d", primary.Port)
-	checked := CheckUnlockServices(ctx, socksAddr, serviceIDs, timeout)
+	checked := CheckUnlockServices(ctx, socksAddr, serviceIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 	merged := mergeUnlockResults(prevReport.Services, checked, !checkAll && len(serviceIDs) > 0)
 	passed, failedIDs := EvaluateUnlockRequirement(merged, umCfg)
 
@@ -99,6 +99,7 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	m.unlock.Endpoint = epLabel
 	m.unlock.ExitIPv4 = exitV4
 	m.unlock.ExitIPv6 = exitV6
+	m.unlock.StackPolicy = umCfg.StackPolicy
 	m.unlock.Services = merged
 	m.unlock.RequiredPassed = passed
 	if passed {
@@ -181,6 +182,7 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		m.unlock.Endpoint = epLabel
 		m.unlock.ExitIPv4 = v4
 		m.unlock.ExitIPv6 = v6
+		m.unlock.StackPolicy = umCfg.StackPolicy
 		if len(passedServices) > 0 {
 			m.unlock.CheckedAt = time.Now().Unix()
 			m.unlock.Services = mergeUnlockResults(m.unlock.Services, passedServices, len(reqIDs) > 0)
@@ -214,7 +216,7 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		testedKeys[endpointKey(*sl.Endpoint)] = true
 		tier1Count++
 		socks := fmt.Sprintf("127.0.0.1:%d", sl.Port)
-		res := CheckUnlockServices(ctx, socks, reqIDs, timeout)
+		res := CheckUnlockServices(ctx, socks, reqIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 		if len(reqIDs) == 0 {
 			continue
 		}
@@ -295,7 +297,7 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 				m.stagingMu.Unlock()
 				continue
 			}
-			res := CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", stInfo.Port), reqIDs, timeout)
+			res := CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", stInfo.Port), reqIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 			m.usque.StopSlot(usque.StagingSlotIndex)
 			m.stagingMu.Unlock()
 
@@ -332,7 +334,7 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 			_ = m.usque.RestartAllLiveSlots(ctx)
 			m.refreshDualStackExit(ctx)
 			if p := m.usque.PrimaryInfo(); p != nil && p.State == usque.SlotReady {
-				res := CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, timeout)
+				res := CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 				ok, failedIDs := EvaluateUnlockRequirement(res, umCfg)
 				msg := fmt.Sprintf("Tier-3 已重新注册免费 WARP 凭据并重启全部槽位（检测=%v, 未通过=%v）", ok, failedIDs)
 				m.bus.Infof("unlock", "%s", msg)
@@ -344,7 +346,7 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 	// Re-probe current active once so report stays accurate even if rotation didn't improve unlock
 	var latestRes []ServiceUnlockResult
 	if p := m.usque.PrimaryInfo(); p != nil && p.State == usque.SlotReady {
-		latestRes = CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, timeout)
+		latestRes = CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 	}
 	okNow, failedNow := EvaluateUnlockRequirement(latestRes, umCfg)
 	msg := fmt.Sprintf("已轮换检测备用槽位与节点（未找到全部解锁 [%s] 的新出口；同一 Cloudflare 机房可能共享出口段）", strings.Join(failedNow, ","))

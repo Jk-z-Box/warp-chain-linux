@@ -108,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/warp/wg-account", auth(s.handleWarpWGAccount))
 	mux.HandleFunc("POST /api/warp/switch", auth(s.handleWarpSwitch))
 	mux.HandleFunc("POST /api/warp/speedtest", auth(s.handleWarpSpeedtest))
+	mux.HandleFunc("POST /api/warp/host-egress", auth(s.handleWarpHostEgress))
 	mux.HandleFunc("POST /api/service/reload", auth(s.handleServiceReload))
 	mux.HandleFunc("GET /api/connections", auth(s.handleConnections))
 	mux.HandleFunc("DELETE /api/connections/{id}", auth(s.handleCloseConnection))
@@ -263,7 +264,10 @@ func (s *Server) applySingbox(ctx context.Context) error {
 	if p := s.usque.PrimaryInfo(); p != nil {
 		tag = p.Tag
 	}
-	return s.singbox.GenerateAndApply(ctx, tag)
+	if err := s.singbox.GenerateAndApply(ctx, tag); err != nil {
+		return err
+	}
+	return s.monitor.SyncHostEgress(ctx)
 }
 
 // --- Handlers ---
@@ -445,6 +449,43 @@ func (s *Server) handleWarpSpeedtest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "speed_mbps": mbps})
+}
+
+func (s *Server) handleWarpHostEgress(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, 400, "invalid request body")
+		return
+	}
+	if err := s.cfg.Update(func(c *config.AppConfig) error {
+		c.Warp.HostEgressEnabled = req.Enabled
+		return nil
+	}); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	if !req.Enabled {
+		_ = sysnet.CleanupHostEgress()
+	}
+	if err := s.applySingbox(r.Context()); err != nil {
+		if req.Enabled {
+			_ = s.cfg.Update(func(c *config.AppConfig) error {
+				c.Warp.HostEgressEnabled = false
+				return nil
+			})
+			_ = sysnet.CleanupHostEgress()
+		}
+		writeError(w, 500, err.Error())
+		return
+	}
+	s.monitor.PersistState()
+	writeJSON(w, 200, map[string]any{
+		"ok":                  true,
+		"host_egress_enabled": req.Enabled,
+		"host_egress_active":  sysnet.HostEgressActive(),
+	})
 }
 
 func (s *Server) handleUnlockStatus(w http.ResponseWriter, r *http.Request) {
@@ -1351,6 +1392,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	err := s.cfg.Update(func(c *config.AppConfig) error {
 		c.Warp.IPMode = incoming.Warp.IPMode
 		c.Warp.EgressIPMode = incoming.Warp.EgressIPMode
+		c.Warp.HostEgressEnabled = incoming.Warp.HostEgressEnabled
 		c.Warp.TransportPref = incoming.Warp.TransportPref
 		c.Warp.DefaultSNI = incoming.Warp.DefaultSNI
 		c.Warp.MTU = incoming.Warp.MTU
@@ -1362,7 +1404,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
-		incoming.Scanner.SchemaVersion = 4
+		incoming.Scanner.SchemaVersion = 5
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {
@@ -1376,7 +1418,11 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	newSnap := s.cfg.Snapshot()
 	egressChanged := prevSnap.Warp.EgressIPMode != newSnap.Warp.EgressIPMode
-	s.monitor.OnEgressConfigUpdated(r.Context(), egressChanged)
+	hostEgressChanged := prevSnap.Warp.HostEgressEnabled != newSnap.Warp.HostEgressEnabled
+	if hostEgressChanged && !newSnap.Warp.HostEgressEnabled {
+		_ = sysnet.CleanupHostEgress()
+	}
+	s.monitor.OnEgressConfigUpdated(r.Context(), egressChanged || hostEgressChanged)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

@@ -2,8 +2,11 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -11,19 +14,32 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
+	"golang.org/x/net/proxy"
 )
 
 const unlockUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-type ServiceUnlockResult struct {
-	ID        string `json:"id"`       // chatgpt | claude | gemini | netflix | youtube | disney
-	Name      string `json:"name"`     // Human-readable name
-	Category  string `json:"category"` // ai | streaming
-	Status    string `json:"status"`   // unlocked | originals_only | blocked | error | untested
+var errNoStackRecord = errors.New("no DNS record for requested IP version")
+
+type StackUnlockResult struct {
+	Status    string `json:"status"` // unlocked | originals_only | blocked | error | unsupported | untested
 	Unlocked  bool   `json:"unlocked"`
 	Region    string `json:"region"`
 	Detail    string `json:"detail"`
 	LatencyMs int64  `json:"latency_ms"`
+}
+
+type ServiceUnlockResult struct {
+	ID        string            `json:"id"`       // chatgpt | claude | gemini | netflix | youtube | disney
+	Name      string            `json:"name"`     // Human-readable name
+	Category  string            `json:"category"` // ai | streaming
+	Status    string            `json:"status"`   // unlocked | partial | originals_only | blocked | error | unsupported | untested
+	Unlocked  bool              `json:"unlocked"`
+	Region    string            `json:"region"`
+	Detail    string            `json:"detail"`
+	LatencyMs int64             `json:"latency_ms"`
+	IPv4      StackUnlockResult `json:"ipv4"`
+	IPv6      StackUnlockResult `json:"ipv6"`
 }
 
 type UnlockReport struct {
@@ -33,6 +49,7 @@ type UnlockReport struct {
 	Endpoint          string                `json:"endpoint"`
 	ExitIPv4          string                `json:"exit_ipv4"`
 	ExitIPv6          string                `json:"exit_ipv6"`
+	StackPolicy       string                `json:"stack_policy"`
 	RequiredPassed    bool                  `json:"required_passed"`
 	FailStreak        int                   `json:"fail_streak"`
 	LastRefreshAt     int64                 `json:"last_refresh_at"`
@@ -89,13 +106,155 @@ func DefaultUntestedUnlockServices() []ServiceUnlockResult {
 			Name:     m.Name,
 			Category: m.Category,
 			Status:   "untested",
+			IPv4:     StackUnlockResult{Status: "untested"},
+			IPv6:     StackUnlockResult{Status: "untested"},
 		})
 	}
 	return out
 }
 
-func newUnlockHTTPClient(socksAddr string, timeout time.Duration, followRedirect bool) *http.Client {
-	client := NewHTTPClient(socksAddr, "", timeout)
+type dohCacheEntry struct {
+	ips []string
+	err error
+}
+
+type dohResolverCache struct {
+	socksAddr  string
+	egressMode string
+	mu         sync.Mutex
+	entries    map[string]dohCacheEntry
+}
+
+func newDoHResolverCache(socksAddr, egressMode string) *dohResolverCache {
+	return &dohResolverCache{
+		socksAddr:  socksAddr,
+		egressMode: egressMode,
+		entries:    make(map[string]dohCacheEntry),
+	}
+}
+
+func (c *dohResolverCache) resolve(ctx context.Context, host string, ipVer int) ([]string, error) {
+	key := fmt.Sprintf("%d:%s", ipVer, strings.ToLower(host))
+	c.mu.Lock()
+	if ent, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return ent.ips, ent.err
+	}
+	c.mu.Unlock()
+
+	ips, err := c.queryDoH(ctx, host, ipVer)
+	c.mu.Lock()
+	c.entries[key] = dohCacheEntry{ips: ips, err: err}
+	c.mu.Unlock()
+	return ips, err
+}
+
+func (c *dohResolverCache) queryDoH(ctx context.Context, host string, ipVer int) ([]string, error) {
+	qtype := "A"
+	if ipVer == 6 {
+		qtype = "AAAA"
+	}
+	endpoints := []string{
+		"https://1.1.1.1/dns-query",
+		"https://[2606:4700:4700::1111]/dns-query",
+	}
+	if c.egressMode == "ipv6" {
+		endpoints = []string{
+			"https://[2606:4700:4700::1111]/dns-query",
+			"https://1.1.1.1/dns-query",
+		}
+	}
+
+	httpClient := NewHTTPClient(c.socksAddr, "", 5*time.Second)
+	var lastErr error
+	for _, ep := range endpoints {
+		u := fmt.Sprintf("%s?name=%s&type=%s", ep, host, qtype)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var body struct {
+			Status int `json:"Status"`
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&body)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			lastErr = decErr
+			continue
+		}
+		if resp.StatusCode != 200 {
+			lastErr = fmt.Errorf("doh http %d", resp.StatusCode)
+			continue
+		}
+		var ips []string
+		for _, a := range body.Answer {
+			parsed := net.ParseIP(strings.TrimSpace(a.Data))
+			if parsed == nil {
+				continue
+			}
+			if ipVer == 4 && parsed.To4() != nil {
+				ips = append(ips, parsed.String())
+			} else if ipVer == 6 && parsed.To4() == nil && parsed.To16() != nil {
+				ips = append(ips, parsed.String())
+			}
+		}
+		if len(ips) == 0 {
+			return nil, errNoStackRecord
+		}
+		return ips, nil
+	}
+	if lastErr == nil {
+		lastErr = errNoStackRecord
+	}
+	return nil, lastErr
+}
+
+func newStackUnlockHTTPClient(socksAddr string, ipVer int, timeout time.Duration, followRedirect bool, cache *dohResolverCache) *http.Client {
+	dialer, dialErr := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			targetHost := host
+			if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+				if (ipVer == 4 && ip.To4() == nil) || (ipVer == 6 && ip.To4() != nil) {
+					return nil, errNoStackRecord
+				}
+			} else {
+				ips, rErr := cache.resolve(ctx, host, ipVer)
+				if rErr != nil {
+					return nil, rErr
+				}
+				targetHost = ips[0]
+			}
+			targetAddr := net.JoinHostPort(targetHost, port)
+			if cd, ok := dialer.(proxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, targetAddr)
+			}
+			return dialer.Dial(network, targetAddr)
+		},
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
 	if !followRedirect {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -125,9 +284,9 @@ func fetchTraceLoc(ctx context.Context, client *http.Client, traceURL string) st
 	return ""
 }
 
-// CheckUnlockServices runs HTTP unlock probes concurrently over socksAddr.
+// CheckUnlockServices runs dual-stack HTTP unlock probes concurrently over socksAddr.
 // If serviceIDs is empty, all 6 supported services are checked.
-func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []string, timeout time.Duration) []ServiceUnlockResult {
+func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []string, egressMode, stackPolicy string, timeout time.Duration) []ServiceUnlockResult {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
@@ -142,6 +301,7 @@ func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []str
 		}
 	}
 
+	cache := newDoHResolverCache(socksAddr, egressMode)
 	results := DefaultUntestedUnlockServices()
 	var wg sync.WaitGroup
 	for i := range AllUnlockServices {
@@ -150,29 +310,38 @@ func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []str
 			continue
 		}
 		wg.Add(1)
-		go func(idx int, id string) {
+		go func(idx int, m unlockServiceMeta) {
 			defer wg.Done()
-			results[idx] = probeSingleUnlockService(ctx, socksAddr, id, timeout)
-		}(i, meta.ID)
+			var v4, v6 StackUnlockResult
+			switch egressMode {
+			case "ipv4":
+				v4 = probeUnlockServiceStack(ctx, socksAddr, m.ID, 4, timeout, cache)
+				v6 = StackUnlockResult{Status: "untested", Detail: "已关闭 IPv6 出口"}
+			case "ipv6":
+				v4 = StackUnlockResult{Status: "untested", Detail: "已关闭 IPv4 出口"}
+				v6 = probeUnlockServiceStack(ctx, socksAddr, m.ID, 6, timeout, cache)
+			default:
+				var stWG sync.WaitGroup
+				stWG.Add(2)
+				go func() {
+					defer stWG.Done()
+					v4 = probeUnlockServiceStack(ctx, socksAddr, m.ID, 4, timeout, cache)
+				}()
+				go func() {
+					defer stWG.Done()
+					v6 = probeUnlockServiceStack(ctx, socksAddr, m.ID, 6, timeout, cache)
+				}()
+				stWG.Wait()
+			}
+			results[idx] = aggregateDualStackUnlock(m, v4, v6, egressMode, stackPolicy)
+		}(i, meta)
 	}
 	wg.Wait()
 	return results
 }
 
-func probeSingleUnlockService(ctx context.Context, socksAddr, id string, timeout time.Duration) ServiceUnlockResult {
-	meta := AllUnlockServices[0]
-	for _, m := range AllUnlockServices {
-		if m.ID == id {
-			meta = m
-			break
-		}
-	}
-	res := ServiceUnlockResult{
-		ID:       meta.ID,
-		Name:     meta.Name,
-		Category: meta.Category,
-		Status:   "error",
-	}
+func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer int, timeout time.Duration, cache *dohResolverCache) StackUnlockResult {
+	res := StackUnlockResult{Status: "error"}
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
@@ -182,25 +351,151 @@ func probeSingleUnlockService(ctx context.Context, socksAddr, id string, timeout
 
 	switch id {
 	case "chatgpt":
-		probeChatGPT(pCtx, socksAddr, timeout, &res)
+		probeChatGPT(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "claude":
-		probeClaude(pCtx, socksAddr, timeout, &res)
+		probeClaude(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "gemini":
-		probeGemini(pCtx, socksAddr, timeout, &res)
+		probeGemini(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "netflix":
-		probeNetflix(pCtx, socksAddr, timeout, &res)
+		probeNetflix(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "youtube":
-		probeYouTube(pCtx, socksAddr, timeout, &res)
+		probeYouTube(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "disney":
-		probeDisney(pCtx, socksAddr, timeout, &res)
+		probeDisney(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	default:
 		res.Detail = "unknown service"
 	}
 	return res
 }
 
-func probeChatGPT(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, false)
+func markProbeNetworkError(res *StackUnlockResult, err error, ipVer int) {
+	if errors.Is(err, errNoStackRecord) {
+		res.Status = "unsupported"
+		res.Detail = fmt.Sprintf("no IPv%d record", ipVer)
+		return
+	}
+	res.Status = "error"
+	res.Detail = err.Error()
+}
+
+func stackShortSummary(s StackUnlockResult) string {
+	switch s.Status {
+	case "unlocked":
+		if s.Region != "" {
+			return "解锁(" + s.Region + ")"
+		}
+		return "解锁"
+	case "originals_only":
+		return "自制剧"
+	case "blocked":
+		if s.Region != "" {
+			return "受限(" + s.Region + ")"
+		}
+		return "受限"
+	case "unsupported":
+		return "无记录"
+	case "error":
+		return "超时"
+	default:
+		return "未测"
+	}
+}
+
+func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, egressMode, stackPolicy string) ServiceUnlockResult {
+	out := ServiceUnlockResult{
+		ID:       meta.ID,
+		Name:     meta.Name,
+		Category: meta.Category,
+		IPv4:     v4,
+		IPv6:     v6,
+	}
+	if v4.LatencyMs > out.LatencyMs {
+		out.LatencyMs = v4.LatencyMs
+	}
+	if v6.LatencyMs > out.LatencyMs {
+		out.LatencyMs = v6.LatencyMs
+	}
+
+	if egressMode == "ipv4" {
+		out.Status = v4.Status
+		out.Unlocked = v4.Unlocked
+		out.Region = v4.Region
+		out.Detail = "v4: " + v4.Detail
+		return out
+	}
+	if egressMode == "ipv6" {
+		out.Status = v6.Status
+		out.Unlocked = v6.Unlocked
+		out.Region = v6.Region
+		out.Detail = "v6: " + v6.Detail
+		return out
+	}
+
+	out.Unlocked = evalDualStackPass(v4, v6, stackPolicy)
+	if v4.Region != "" {
+		out.Region = v4.Region
+	} else {
+		out.Region = v6.Region
+	}
+	out.Detail = fmt.Sprintf("v4:%s | v6:%s", stackShortSummary(v4), stackShortSummary(v6))
+
+	switch {
+	case v4.Unlocked && v6.Unlocked:
+		out.Status = "unlocked"
+	case v4.Unlocked || v6.Unlocked:
+		switch stackPolicy {
+		case "both":
+			out.Status = "partial"
+		case "ipv4":
+			if v4.Unlocked {
+				out.Status = "unlocked"
+			} else {
+				out.Status = v4.Status
+			}
+		case "ipv6":
+			if v6.Unlocked {
+				out.Status = "unlocked"
+			} else {
+				out.Status = v6.Status
+			}
+		default: // either
+			out.Status = "unlocked"
+		}
+	default:
+		if v4.Status == "originals_only" || v6.Status == "originals_only" {
+			out.Status = "originals_only"
+		} else if v4.Status == "blocked" || v6.Status == "blocked" {
+			out.Status = "blocked"
+		} else if v4.Status == "unsupported" && v6.Status == "unsupported" {
+			out.Status = "unsupported"
+		} else {
+			out.Status = "error"
+		}
+	}
+	return out
+}
+
+func evalDualStackPass(v4, v6 StackUnlockResult, stackPolicy string) bool {
+	switch stackPolicy {
+	case "ipv4":
+		return v4.Unlocked
+	case "ipv6":
+		return v6.Unlocked
+	case "both":
+		if v6.Status == "untested" && v4.Status != "untested" {
+			return v4.Unlocked
+		}
+		if v4.Status == "untested" && v6.Status != "untested" {
+			return v6.Unlocked
+		}
+		return v4.Unlocked && v6.Unlocked
+	default: // "either"
+		return v4.Unlocked || v6.Unlocked
+	}
+}
+
+func probeChatGPT(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
 	loc := fetchTraceLoc(ctx, c, "https://chatgpt.com/cdn-cgi/trace")
 	if loc != "" {
 		res.Region = loc
@@ -213,7 +508,7 @@ func probeChatGPT(ctx context.Context, socksAddr string, timeout time.Duration, 
 	req.Header.Set("User-Agent", unlockUserAgent)
 	resp, err := c.Do(req)
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	_ = resp.Body.Close()
@@ -238,8 +533,8 @@ func probeChatGPT(ctx context.Context, socksAddr string, timeout time.Duration, 
 	res.Detail = fmt.Sprintf("HTTP %d", resp.StatusCode)
 }
 
-func probeClaude(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, false)
+func probeClaude(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
 	loc := fetchTraceLoc(ctx, c, "https://claude.ai/cdn-cgi/trace")
 	if loc != "" {
 		res.Region = loc
@@ -252,7 +547,7 @@ func probeClaude(ctx context.Context, socksAddr string, timeout time.Duration, r
 	req.Header.Set("User-Agent", unlockUserAgent)
 	resp, err := c.Do(req)
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	_ = resp.Body.Close()
@@ -280,8 +575,8 @@ func probeClaude(ctx context.Context, socksAddr string, timeout time.Duration, r
 	res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
 }
 
-func probeGemini(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, true)
+func probeGemini(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/", nil)
 	if err != nil {
 		res.Detail = err.Error()
@@ -291,7 +586,7 @@ func probeGemini(ctx context.Context, socksAddr string, timeout time.Duration, r
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	resp, err := c.Do(req)
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1500*1024))
@@ -346,8 +641,8 @@ func parseNetflixOriginRegion(hdr string) string {
 	return "US"
 }
 
-func probeNetflix(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, false)
+func probeNetflix(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
 	doReq := func(url string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
@@ -364,7 +659,7 @@ func probeNetflix(ctx context.Context, socksAddr string, timeout time.Duration, 
 
 	resp, err := doReq("https://www.netflix.com/title/81280792")
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	if resp.StatusCode == 200 || resp.StatusCode == 301 || resp.StatusCode == 302 {
@@ -383,7 +678,7 @@ func probeNetflix(ctx context.Context, socksAddr string, timeout time.Duration, 
 	if resp.StatusCode == 404 {
 		origResp, err2 := doReq("https://www.netflix.com/title/80018499")
 		if err2 != nil {
-			res.Detail = err2.Error()
+			markProbeNetworkError(res, err2, ipVer)
 			return
 		}
 		if origResp.StatusCode == 200 || origResp.StatusCode == 301 || origResp.StatusCode == 302 {
@@ -420,8 +715,8 @@ func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool
 	return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
 }
 
-func probeYouTube(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, true)
+func probeYouTube(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/premium", nil)
 	if err != nil {
 		res.Detail = err.Error()
@@ -431,7 +726,7 @@ func probeYouTube(ctx context.Context, socksAddr string, timeout time.Duration, 
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	resp, err := c.Do(req)
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
@@ -464,8 +759,8 @@ func parseDisneyLocation(statusCode int, location string) (status string, unlock
 	return "blocked", false, "", fmt.Sprintf("HTTP %d", statusCode)
 }
 
-func probeDisney(ctx context.Context, socksAddr string, timeout time.Duration, res *ServiceUnlockResult) {
-	c := newUnlockHTTPClient(socksAddr, timeout, false)
+func probeDisney(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.disneyplus.com/", nil)
 	if err != nil {
 		res.Detail = err.Error()
@@ -475,7 +770,7 @@ func probeDisney(ctx context.Context, socksAddr string, timeout time.Duration, r
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	resp, err := c.Do(req)
 	if err != nil {
-		res.Detail = err.Error()
+		markProbeNetworkError(res, err, ipVer)
 		return
 	}
 	_ = resp.Body.Close()
@@ -499,7 +794,15 @@ func EvaluateUnlockRequirement(services []ServiceUnlockResult, cfg config.Unlock
 	var passCount int
 	for _, reqID := range cfg.RequiredServices {
 		r, ok := byID[reqID]
-		if ok && r.Unlocked {
+		if !ok {
+			failedIDs = append(failedIDs, reqID)
+			continue
+		}
+		svcPass := r.Unlocked
+		if r.IPv4.Status != "" || r.IPv6.Status != "" {
+			svcPass = evalDualStackPass(r.IPv4, r.IPv6, cfg.StackPolicy)
+		}
+		if svcPass {
 			passCount++
 		} else {
 			failedIDs = append(failedIDs, reqID)

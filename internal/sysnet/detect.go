@@ -67,7 +67,11 @@ func Detect(ctx context.Context) HostInfo {
 }
 
 func probeStack(network, addr string) bool {
-	conn, err := net.DialTimeout(network, addr, 1500*time.Millisecond)
+	d := &net.Dialer{
+		Timeout: 1500 * time.Millisecond,
+		Control: BypassDialerControl,
+	}
+	conn, err := d.Dial(network, addr)
 	if err != nil {
 		return false
 	}
@@ -76,7 +80,10 @@ func probeStack(network, addr string) bool {
 }
 
 func fetchPublicIP(ctx context.Context, network string, urls []string) string {
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	dialer := &net.Dialer{
+		Timeout: 2 * time.Second,
+		Control: BypassDialerControl,
+	}
 	client := &http.Client{
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{

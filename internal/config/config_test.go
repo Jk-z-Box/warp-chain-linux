@@ -72,24 +72,26 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 4 {
-		t.Fatalf("expected migrated schema_version=4, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 5 {
+		t.Fatalf("expected migrated schema_version=5, got %d", cfg.Scanner.SchemaVersion)
 	}
 	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
 		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
 			cfg.Scanner.SelectionMode, cfg.Scanner.SwitchLatencyDeltaMs, cfg.Scanner.SwitchCooldownMin)
 	}
-	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 {
-		t.Fatalf("v1.3 egress/slots defaults not set: egress=%s slots=%d",
-			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots)
+	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 || cfg.Warp.HostEgressEnabled {
+		t.Fatalf("v1.3/v1.5 warp defaults mismatch: egress=%s slots=%d host_egress=%v",
+			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots, cfg.Warp.HostEgressEnabled)
 	}
-	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 {
-		t.Fatalf("v1.4 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
+	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 || cfg.Scanner.UnlockMonitor.StackPolicy != "either" {
+		t.Fatalf("v1.4/v1.5 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
 	}
 
-	// Ensure user can toggle UnlockMonitor off and pick custom services without being overwritten.
+	// Ensure user can toggle UnlockMonitor/HostEgress and pick custom services/stack_policy without being overwritten.
 	if err := cfg.Update(func(c *AppConfig) error {
+		c.Warp.HostEgressEnabled = true
 		c.Scanner.UnlockMonitor.Enabled = false
+		c.Scanner.UnlockMonitor.StackPolicy = "both"
 		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney"}
 		return nil
 	}); err != nil {
@@ -99,8 +101,14 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !reloaded.Warp.HostEgressEnabled {
+		t.Fatal("warp.host_egress_enabled=true was not persisted")
+	}
 	if reloaded.Scanner.UnlockMonitor.Enabled {
 		t.Fatal("unlock_monitor.enabled=false was overwritten on reload")
+	}
+	if reloaded.Scanner.UnlockMonitor.StackPolicy != "both" {
+		t.Fatalf("stack_policy mismatch: got %q, want both", reloaded.Scanner.UnlockMonitor.StackPolicy)
 	}
 	wantUnlock := []string{"claude", "youtube", "disney"}
 	if !reflect.DeepEqual(reloaded.Scanner.UnlockMonitor.RequiredServices, wantUnlock) {
