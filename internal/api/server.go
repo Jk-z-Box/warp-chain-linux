@@ -166,6 +166,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/config", auth(s.handlePutConfig))
 	mux.HandleFunc("GET /api/logs", auth(s.handleLogs))
 	mux.HandleFunc("GET /api/system/check-update", auth(s.handleCheckUpdate))
+	mux.HandleFunc("GET /api/system/kernel-wg", auth(s.handleGetKernelWG))
+	mux.HandleFunc("POST /api/system/repair-kernel-wg", auth(s.handleRepairKernelWG))
 	mux.HandleFunc("POST /api/system/backup", auth(s.handleBackup))
 
 	// Static SPA fallback
@@ -466,25 +468,49 @@ func (s *Server) handleWarpHostEgress(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
-	if !req.Enabled {
-		_ = sysnet.CleanupHostEgress()
-	}
-	if err := s.applySingbox(r.Context()); err != nil {
+	if err := s.monitor.SyncHostEgress(r.Context()); err != nil {
 		if req.Enabled {
 			_ = s.cfg.Update(func(c *config.AppConfig) error {
 				c.Warp.HostEgressEnabled = false
 				return nil
 			})
-			_ = sysnet.CleanupHostEgress()
+			_ = s.monitor.SyncHostEgress(r.Context())
 		}
 		writeError(w, 500, err.Error())
 		return
 	}
 	s.monitor.PersistState()
+	engine := sysnet.HostEgressEngine()
 	writeJSON(w, 200, map[string]any{
 		"ok":                  true,
 		"host_egress_enabled": req.Enabled,
-		"host_egress_active":  sysnet.HostEgressActive(),
+		"host_egress_active":  engine != "off",
+		"host_egress_engine":  engine,
+		"kernel_wg":           sysnet.InspectKernelWG(),
+	})
+}
+
+func (s *Server) handleGetKernelWG(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, sysnet.InspectKernelWG())
+}
+
+func (s *Server) handleRepairKernelWG(w http.ResponseWriter, r *http.Request) {
+	st, err := s.monitor.TriggerKernelWGRepair(r.Context())
+	engine := sysnet.HostEgressEngine()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{
+			"ok":                 false,
+			"error":              err.Error(),
+			"kernel_wg":          st,
+			"host_egress_engine": engine,
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                 true,
+		"kernel_wg":          st,
+		"host_egress_engine": engine,
+		"host_egress_active": engine != "off",
 	})
 }
 
@@ -1393,6 +1419,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		c.Warp.IPMode = incoming.Warp.IPMode
 		c.Warp.EgressIPMode = incoming.Warp.EgressIPMode
 		c.Warp.HostEgressEnabled = incoming.Warp.HostEgressEnabled
+		c.Warp.AutoRepairKernel = incoming.Warp.AutoRepairKernel
 		c.Warp.TransportPref = incoming.Warp.TransportPref
 		c.Warp.DefaultSNI = incoming.Warp.DefaultSNI
 		c.Warp.MTU = incoming.Warp.MTU
@@ -1404,7 +1431,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
-		incoming.Scanner.SchemaVersion = 5
+		incoming.Scanner.SchemaVersion = 6
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {

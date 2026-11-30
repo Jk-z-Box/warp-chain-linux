@@ -536,6 +536,9 @@ func (m *Manager) StartSlot(ctx context.Context, slotIdx int, ep store.Endpoint,
 	runCtx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(runCtx, binPath, args...)
 	sysnet.ConfigureBypassCmd(cmd)
+	if engineName == "sing-box-wg" {
+		cmd.Env = append(os.Environ(), "GOMEMLIMIT=32MiB", "GOGC=30")
+	}
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 

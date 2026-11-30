@@ -375,6 +375,7 @@ async function reconcileSlots() {
 
 const unlockRefreshAllowReg = ref(false)
 const hostEgressBusy = ref(false)
+const kernelRepairBusy = ref(false)
 const unlockServiceList = [
   { id: 'chatgpt', name: 'ChatGPT / OpenAI', cat: 'AI' },
   { id: 'claude', name: 'Claude', cat: 'AI' },
@@ -427,12 +428,15 @@ async function toggleHostEgress() {
     if (status.value?.runtime) {
       status.value.runtime.host_egress_enabled = !!res.host_egress_enabled
       status.value.runtime.host_egress_active = !!res.host_egress_active
+      if (res.host_egress_engine) status.value.runtime.host_egress_engine = res.host_egress_engine
+      if (res.kernel_wg) status.value.runtime.kernel_wg = res.kernel_wg
     }
     if (sysConfig.value?.warp) {
       sysConfig.value.warp.host_egress_enabled = !!res.host_egress_enabled
     }
+    const engName = res.host_egress_engine === 'kernel_wg' ? '内核 WireGuard 极速引擎' : '混合用户态 TUN'
     notify(res.host_egress_enabled
-      ? (res.host_egress_active ? '已开启 VPS 宿主机默认 WARP 双栈出口 (warp0)' : '已启用宿主机默认出口，等待 WARP 槽位就绪后自动激活')
+      ? (res.host_egress_active ? `已开启 VPS 宿主机默认双栈出口 (${engName})` : '已启用宿主机默认出口，等待 WARP 节点就绪后自动激活')
       : '已关闭宿主机默认 WARP 出口，宿主机已恢复原默认路由')
     await loadAll()
   } catch (e: any) {
@@ -440,6 +444,32 @@ async function toggleHostEgress() {
   } finally {
     hostEgressBusy.value = false
   }
+}
+
+async function repairKernelWG() {
+  if (kernelRepairBusy.value) return
+  kernelRepairBusy.value = true
+  try {
+    notify('正在自动诊断并修复系统内核 WireGuard 支持 (安装 wireguard-tools / DKMS)...')
+    const res = await api<any>('/api/system/repair-kernel-wg', { method: 'POST' })
+    if (status.value?.runtime && res.kernel_wg) {
+      status.value.runtime.kernel_wg = res.kernel_wg
+    }
+    notify(res.kernel_wg?.last_repair_detail || '内核 WireGuard 修复完成')
+    await loadAll()
+  } catch (e: any) {
+    notify(`内核修复提示: ${e.message}`)
+    await loadAll()
+  } finally {
+    kernelRepairBusy.value = false
+  }
+}
+
+function hostEgressEngineText(rt: any): string {
+  if (!rt?.host_egress_active) {
+    return rt?.host_egress_enabled ? '宿主机出口: 待激活' : '宿主机出口: 关闭'
+  }
+  return rt?.host_egress_engine === 'kernel_wg' ? '内核 WireGuard 极速 (warp0)' : '用户态混合栈 (warp0)'
 }
 
 async function toggleUnlockRequired(id: string) {
@@ -1056,19 +1086,29 @@ function egressLabel(mode: string) {
           <div class="flex between wrap gap-2" style="padding-top:6px;border-top:1px solid var(--border);">
             <span
               class="badge"
-              :class="status?.runtime?.host_egress_active ? 'badge-green' : (status?.runtime?.host_egress_enabled ? 'badge-amber' : 'badge-muted')"
-              title="自动绕过 Tailscale、SSH 入站回程、局域网与本地回环，仅接管宿主机默认外网出口"
+              :class="status?.runtime?.host_egress_engine==='kernel_wg' ? 'badge-green' : (status?.runtime?.host_egress_active ? 'badge-blue' : (status?.runtime?.host_egress_enabled ? 'badge-amber' : 'badge-muted'))"
+              :title="status?.runtime?.host_egress_endpoint ? `宿主机出口节点: ${status.runtime.host_egress_endpoint}` : '自动绕过 Tailscale、SSH 入站回程、局域网与本地回环'"
             >
-              {{ status?.runtime?.host_egress_active ? '宿主机出口: warp0 接管中' : (status?.runtime?.host_egress_enabled ? '宿主机出口: 待激活' : '宿主机出口: 关闭') }}
+              {{ hostEgressEngineText(status?.runtime) }}
             </span>
-            <button
-              class="btn btn-sm"
-              :class="status?.runtime?.host_egress_enabled ? 'btn-danger' : 'btn-primary'"
-              :disabled="hostEgressBusy"
-              @click="toggleHostEgress"
-            >
-              {{ hostEgressBusy ? '切换中...' : (status?.runtime?.host_egress_enabled ? '关闭宿主机默认出口' : '设为 VPS 默认出口') }}
-            </button>
+            <div class="flex gap-1 wrap">
+              <button
+                v-if="status?.runtime?.kernel_wg && !status.runtime.kernel_wg.supported && status.runtime.kernel_wg.can_auto_repair"
+                class="btn btn-sm"
+                :disabled="kernelRepairBusy || status?.runtime?.kernel_wg?.repairing"
+                @click="repairKernelWG"
+              >
+                {{ (kernelRepairBusy || status?.runtime?.kernel_wg?.repairing) ? '修复中...' : '一键修复内核 WG' }}
+              </button>
+              <button
+                class="btn btn-sm"
+                :class="status?.runtime?.host_egress_enabled ? 'btn-danger' : 'btn-primary'"
+                :disabled="hostEgressBusy"
+                @click="toggleHostEgress"
+              >
+                {{ hostEgressBusy ? '切换中...' : (status?.runtime?.host_egress_enabled ? '关闭宿主机默认出口' : '设为 VPS 默认出口') }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1464,11 +1504,27 @@ function egressLabel(mode: string) {
                 </div>
               </div>
             </div>
-            <div style="margin-top:8px;">
+            <div style="margin-top:8px;display:grid;gap:6px;">
               <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
                 <input type="checkbox" v-model="sysConfig.warp.host_egress_enabled" />
-                将 WARP 双栈出口设为 VPS 宿主机默认出口（<span class="mono">warp0</span> 策略路由，自动绕过 Tailscale / SSH 回程 / 局域网 / 其他网卡）
+                将 WARP 双栈出口设为 VPS 宿主机默认出口（优先使用内核 WireGuard 极速引擎，自动绕过 Tailscale / SSH / 局域网）
               </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+                <input type="checkbox" v-model="sysConfig.warp.auto_repair_kernel" />
+                当系统内核缺少 WireGuard 支持时自动修复系统依赖（自动安装 <span class="mono">wireguard-tools</span> / <span class="mono">wireguard-dkms</span>）
+              </label>
+              <div v-if="status?.runtime?.kernel_wg" class="flex between wrap gap-2 muted" style="font-size:12px;">
+                <span>
+                  内核状态: {{ status.runtime.kernel_wg.distro_id || 'linux' }} ({{ status.runtime.kernel_wg.kernel_version }}) ·
+                  <strong :style="{ color: status.runtime.kernel_wg.supported ? '#4ade80' : '#fbbf24' }">
+                    {{ status.runtime.kernel_wg.supported ? '内核 WG 已就绪' : `未就绪 (模块=${status.runtime.kernel_wg.module_available}, wg工具=${status.runtime.kernel_wg.wg_tool_installed})` }}
+                  </strong>
+                  <template v-if="status.runtime.kernel_wg.last_repair_detail"> · {{ status.runtime.kernel_wg.last_repair_detail }}</template>
+                </span>
+                <button class="btn btn-sm" :disabled="kernelRepairBusy || status.runtime.kernel_wg.repairing" @click="repairKernelWG">
+                  {{ (kernelRepairBusy || status.runtime.kernel_wg.repairing) ? '修复中...' : '检测并修复内核 WG' }}
+                </button>
+              </div>
             </div>
           </div>
 

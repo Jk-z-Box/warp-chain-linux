@@ -10,9 +10,12 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+var hostEgressOpMu sync.Mutex
 
 func findNetTool(name string) string {
 	if p, err := exec.LookPath(name); err == nil {
@@ -67,23 +70,61 @@ func BypassDialerControl(_, _ string, c syscall.RawConn) error {
 	return nil
 }
 
-// HostEgressActive reports whether warp0 exists and table 51888 holds an active default route.
-func HostEgressActive() bool {
-	if _, err := net.InterfaceByName(HostEgressIface); err != nil {
+func isKernelWGInterface(name string) bool {
+	out, err := exec.Command(findNetTool("ip"), "-d", "link", "show", "dev", name).CombinedOutput()
+	if err != nil {
 		return false
 	}
+	return strings.Contains(string(out), "wireguard")
+}
+
+// HostEgressActive reports whether warp0 exists and table 51888 holds an active default route.
+func HostEgressActive() bool {
+	return HostEgressEngine() != "off"
+}
+
+// HostEgressEngine returns "kernel_wg", "userspace_tun", or "off".
+func HostEgressEngine() string {
+	if _, err := net.InterfaceByName(HostEgressIface); err != nil {
+		return "off"
+	}
+	hasDefault := false
 	for _, family := range []string{"-4", "-6"} {
 		out, err := runNetTool("ip", family, "route", "show", "table", strconv.Itoa(HostEgressTable))
 		if err == nil && strings.Contains(out, "default") {
-			return true
+			hasDefault = true
+			break
 		}
 	}
-	return false
+	if !hasDefault {
+		return "off"
+	}
+	if isKernelWGInterface(HostEgressIface) {
+		return "kernel_wg"
+	}
+	return "userspace_tun"
 }
 
-// CleanupHostEgress removes only warp-chain policy rules (pref 20010..20090),
-// table 51888 routes, and WARP_CHAIN_MARK / WARP_CHAIN_NAT chains without touching Tailscale or main routes.
+// DeleteKernelWGInterface deletes warp0 only when it is owned by kernel WireGuard.
+func DeleteKernelWGInterface() error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	if isKernelWGInterface(HostEgressIface) {
+		_ = exec.Command(findNetTool("ip"), "link", "del", "dev", HostEgressIface).Run()
+	}
+	return nil
+}
+
+// CleanupHostEgress removes warp-chain policy rules (pref 20010..20090), table 51888 routes,
+// WARP_CHAIN_MARK / WARP_CHAIN_NAT chains, and any kernel WireGuard warp0 interface without touching Tailscale.
 func CleanupHostEgress() error {
+	hostEgressOpMu.Lock()
+	defer hostEgressOpMu.Unlock()
+	return cleanupHostEgressUnlocked()
+}
+
+func cleanupHostEgressUnlocked() error {
 	if os.Geteuid() != 0 {
 		return nil
 	}
@@ -135,12 +176,17 @@ func CleanupHostEgress() error {
 		_ = exec.Command(bin, "-w", "-t", "nat", "-F", "WARP_CHAIN_NAT").Run()
 		_ = exec.Command(bin, "-w", "-t", "nat", "-X", "WARP_CHAIN_NAT").Run()
 	}
+
+	_ = DeleteKernelWGInterface()
 	return nil
 }
 
-// ApplyHostEgress enables policy-based host default routing through warp0 while strictly preserving
-// Tailscale (5210..5270), incoming host IP replies, local subnets, LAN/other NICs, and warp-chain itself.
+// ApplyHostEgress enables policy-based host default routing through an existing sing-box TUN warp0
+// while strictly preserving Tailscale (5210..5270), incoming host IP replies, local subnets, and LAN/other NICs.
 func ApplyHostEgress(ctx context.Context, egressMode string) error {
+	hostEgressOpMu.Lock()
+	defer hostEgressOpMu.Unlock()
+
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("host egress requires root privileges")
 	}
@@ -163,10 +209,13 @@ func ApplyHostEgress(ctx context.Context, egressMode string) error {
 	}
 
 	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+HostEgressIface+"/rp_filter", []byte("0"), 0644)
-	_ = CleanupHostEgress()
+	_ = cleanupHostEgressUnlocked()
+	return applyPolicyRoutingUnlocked(egressMode)
+}
 
+func applyPolicyRoutingUnlocked(egressMode string) error {
 	failSafe := func(err error) error {
-		_ = CleanupHostEgress()
+		_ = cleanupHostEgressUnlocked()
 		return err
 	}
 
@@ -185,7 +234,6 @@ func ApplyHostEgress(ctx context.Context, egressMode string) error {
 			return failSafe(err)
 		}
 
-		// Best-effort MASQUERADE for marked bypass packets whose source IP was rewritten.
 		if _, err := runNetTool(tool, "-w", "-t", "nat", "-N", "WARP_CHAIN_NAT"); err == nil {
 			_ = exec.Command(findNetTool(tool), "-w", "-t", "nat", "-A", "WARP_CHAIN_NAT", "-m", "mark", "--mark", markHex, "!", "-o", "lo", "-j", "MASQUERADE").Run()
 			_ = exec.Command(findNetTool(tool), "-w", "-t", "nat", "-I", "POSTROUTING", "1", "-j", "WARP_CHAIN_NAT").Run()

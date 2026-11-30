@@ -33,19 +33,21 @@ type CLIConfig struct {
 }
 
 type PathsConfig struct {
-	UsqueBin     string `json:"usque_bin"`
-	SingboxBin   string `json:"singbox_bin"`
-	WarpscoutBin string `json:"warpscout_bin"`
-	DataDir      string `json:"data_dir"`
-	UsqueAccount string `json:"usque_account"`
-	WGAccount    string `json:"wg_account"`
+	UsqueBin      string `json:"usque_bin"`
+	SingboxBin    string `json:"singbox_bin"`
+	WarpscoutBin  string `json:"warpscout_bin"`
+	DataDir       string `json:"data_dir"`
+	UsqueAccount  string `json:"usque_account"`
+	WGAccount     string `json:"wg_account"`
+	WGHostAccount string `json:"wg_host_account"`
 }
 
 type WarpConfig struct {
-	IPMode            string `json:"ip_mode"`          // auto | ipv4 | ipv6 | dual
-	EgressIPMode      string `json:"egress_ip_mode"`   // dual (default) | ipv4 | ipv6
+	IPMode            string `json:"ip_mode"`            // auto | ipv4 | ipv6 | dual
+	EgressIPMode      string `json:"egress_ip_mode"`     // dual (default) | ipv4 | ipv6
 	HostEgressEnabled bool   `json:"host_egress_enabled"`
-	TransportPref     string `json:"transport_pref"`   // auto | wg | masque | h3 | h2
+	AutoRepairKernel  bool   `json:"auto_repair_kernel"` // auto-install wireguard-tools/wireguard-dkms when kernel WG missing
+	TransportPref     string `json:"transport_pref"`     // auto | wg | masque | h3 | h2
 	DefaultSNI        string `json:"default_sni"`
 	MTU               int    `json:"mtu"`
 	WGMTU             int    `json:"wg_mtu"`
@@ -218,13 +220,15 @@ func Default() *AppConfig {
 				SingboxBin:   "/usr/local/bin/sing-box",
 				WarpscoutBin: "/usr/local/bin/warpscout",
 				DataDir:      DefaultDataDir,
-				UsqueAccount: "/etc/warp-chain/usque-account.json",
-				WGAccount:    "/etc/warp-chain/wg-account.json",
+				UsqueAccount:  "/etc/warp-chain/usque-account.json",
+				WGAccount:     "/etc/warp-chain/wg-account.json",
+				WGHostAccount: "/etc/warp-chain/wg-host-account.json",
 			},
 			Warp: WarpConfig{
-				IPMode:        "auto",
-				EgressIPMode:  "dual",
-				TransportPref: "auto",
+				IPMode:           "auto",
+				EgressIPMode:     "dual",
+				AutoRepairKernel: true,
+				TransportPref:    "auto",
 				DefaultSNI:    "consumer-masque.cloudflareclient.com",
 				MTU:           1280,
 				WGMTU:         1280,
@@ -245,7 +249,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 5,
+		SchemaVersion: 6,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -401,6 +405,9 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Paths.WGAccount == "" {
 		c.Paths.WGAccount = "/etc/warp-chain/wg-account.json"
 	}
+	if c.Paths.WGHostAccount == "" {
+		c.Paths.WGHostAccount = "/etc/warp-chain/wg-host-account.json"
+	}
 	if c.Warp.IPMode == "" {
 		c.Warp.IPMode = "auto"
 	}
@@ -533,6 +540,11 @@ func (c *AppConfig) EnsureDefaults() {
 			sc.UnlockMonitor.StackPolicy = "either"
 		}
 		sc.SchemaVersion = 5
+	}
+	// Migrate v1.5.x -> v1.6.0 (SchemaVersion < 6): kernel WireGuard auto-repair default
+	if sc.SchemaVersion < 6 {
+		c.Warp.AutoRepairKernel = true
+		sc.SchemaVersion = 6
 	}
 	switch sc.UnlockMonitor.StackPolicy {
 	case "either", "both", "ipv4", "ipv6":

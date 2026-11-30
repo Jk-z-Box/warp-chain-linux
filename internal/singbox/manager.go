@@ -32,6 +32,7 @@ type Manager struct {
 	startedAt  int64
 	lastError  string
 	configPath string
+	useHostTUN bool
 }
 
 type Status struct {
@@ -79,6 +80,18 @@ func (m *Manager) CheckConfig(ctx context.Context, path string) error {
 	return nil
 }
 
+func (m *Manager) SetUseHostTUN(enabled bool) {
+	m.mu.Lock()
+	m.useHostTUN = enabled
+	m.mu.Unlock()
+}
+
+func (m *Manager) UseHostTUN() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.useHostTUN
+}
+
 func (m *Manager) GenerateAndApply(ctx context.Context, primarySlotTag string) error {
 	snap := m.cfg.Snapshot()
 	inbounds, err := m.store.ListInbounds()
@@ -94,7 +107,7 @@ func (m *Manager) GenerateAndApply(ctx context.Context, primarySlotTag string) e
 		return err
 	}
 
-	doc, err := BuildConfig(snap, inbounds, outbounds, groups, primarySlotTag)
+	doc, err := BuildConfigWithHostTUN(snap, inbounds, outbounds, groups, primarySlotTag, m.UseHostTUN())
 	if err != nil {
 		return err
 	}

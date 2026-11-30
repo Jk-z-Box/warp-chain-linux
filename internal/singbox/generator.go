@@ -18,6 +18,17 @@ func BuildConfig(
 	groups []store.OutboundGroup,
 	primarySlotTag string,
 ) (map[string]any, error) {
+	return BuildConfigWithHostTUN(cfg, inbounds, outbounds, groups, primarySlotTag, cfg.Warp.HostEgressEnabled)
+}
+
+func BuildConfigWithHostTUN(
+	cfg config.ConfigData,
+	inbounds []store.Inbound,
+	outbounds []store.Outbound,
+	groups []store.OutboundGroup,
+	primarySlotTag string,
+	enableHostTUN bool,
+) (map[string]any, error) {
 	if primarySlotTag == "" {
 		primarySlotTag = "warp-slot-1"
 	}
@@ -144,7 +155,7 @@ func BuildConfig(
 	sbRules := []any{
 		map[string]any{"action": "sniff"},
 	}
-	if cfg.Warp.HostEgressEnabled {
+	if enableHostTUN {
 		sbRules = append(sbRules, map[string]any{
 			"inbound":  []string{"host-egress-in"},
 			"protocol": "dns",
@@ -229,7 +240,7 @@ func BuildConfig(
 		})
 	}
 
-	if cfg.Warp.HostEgressEnabled {
+	if enableHostTUN {
 		var tunAddrs []string
 		switch cfg.Warp.EgressIPMode {
 		case "ipv4":
@@ -239,19 +250,15 @@ func BuildConfig(
 		default:
 			tunAddrs = []string{sysnet.HostEgressIPv4CIDR, sysnet.HostEgressIPv6CIDR}
 		}
-		mtu := cfg.Warp.MTU
-		if mtu <= 0 {
-			mtu = 1280
-		}
 		sbInbounds = append(sbInbounds, map[string]any{
 			"type":           "tun",
 			"tag":            "host-egress-in",
 			"interface_name": sysnet.HostEgressIface,
 			"address":        tunAddrs,
-			"mtu":            mtu,
+			"mtu":            9000,
 			"auto_route":     false,
 			"strict_route":   false,
-			"stack":          "gvisor",
+			"stack":          "mixed",
 		})
 		sbRules = append(sbRules, map[string]any{
 			"inbound":  []string{"host-egress-in"},

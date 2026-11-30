@@ -72,24 +72,28 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 5 {
-		t.Fatalf("expected migrated schema_version=5, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 6 {
+		t.Fatalf("expected migrated schema_version=6, got %d", cfg.Scanner.SchemaVersion)
 	}
 	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
 		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
 			cfg.Scanner.SelectionMode, cfg.Scanner.SwitchLatencyDeltaMs, cfg.Scanner.SwitchCooldownMin)
 	}
-	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 || cfg.Warp.HostEgressEnabled {
-		t.Fatalf("v1.3/v1.5 warp defaults mismatch: egress=%s slots=%d host_egress=%v",
-			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots, cfg.Warp.HostEgressEnabled)
+	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 || cfg.Warp.HostEgressEnabled || !cfg.Warp.AutoRepairKernel {
+		t.Fatalf("v1.3/v1.6 warp defaults mismatch: egress=%s slots=%d host_egress=%v auto_repair=%v",
+			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots, cfg.Warp.HostEgressEnabled, cfg.Warp.AutoRepairKernel)
+	}
+	if cfg.Paths.WGHostAccount != "/etc/warp-chain/wg-host-account.json" {
+		t.Fatalf("wg_host_account default mismatch: %q", cfg.Paths.WGHostAccount)
 	}
 	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 || cfg.Scanner.UnlockMonitor.StackPolicy != "either" {
 		t.Fatalf("v1.4/v1.5 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
 	}
 
-	// Ensure user can toggle UnlockMonitor/HostEgress and pick custom services/stack_policy without being overwritten.
+	// Ensure user can toggle UnlockMonitor/HostEgress/AutoRepairKernel and pick custom services/stack_policy without being overwritten.
 	if err := cfg.Update(func(c *AppConfig) error {
 		c.Warp.HostEgressEnabled = true
+		c.Warp.AutoRepairKernel = false
 		c.Scanner.UnlockMonitor.Enabled = false
 		c.Scanner.UnlockMonitor.StackPolicy = "both"
 		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney"}
@@ -103,6 +107,9 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	}
 	if !reloaded.Warp.HostEgressEnabled {
 		t.Fatal("warp.host_egress_enabled=true was not persisted")
+	}
+	if reloaded.Warp.AutoRepairKernel {
+		t.Fatal("warp.auto_repair_kernel=false was overwritten on reload")
 	}
 	if reloaded.Scanner.UnlockMonitor.Enabled {
 		t.Fatal("unlock_monitor.enabled=false was overwritten on reload")

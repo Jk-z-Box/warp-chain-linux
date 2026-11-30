@@ -18,6 +18,14 @@ func HostEgressActive() bool {
 	return false
 }
 
+func HostEgressEngine() string {
+	return "off"
+}
+
+func DeleteKernelWGInterface() error {
+	return nil
+}
+
 func CleanupHostEgress() error {
 	return nil
 }

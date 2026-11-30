@@ -52,6 +52,61 @@ func (m *Manager) wgAccountPath() string {
 	return "/etc/warp-chain/wg-account.json"
 }
 
+func (m *Manager) wgHostAccountPath() string {
+	snap := m.cfg.Snapshot()
+	if snap.Paths.WGHostAccount != "" {
+		return snap.Paths.WGHostAccount
+	}
+	return "/etc/warp-chain/wg-host-account.json"
+}
+
+// EnsureHostWGAccount returns a dedicated WireGuard WARP account for the kernel warp0 interface
+// so its keypair never collides with the userspace proxy pool's wg-account.json.
+func (m *Manager) EnsureHostWGAccount(ctx context.Context) (*WGAccountConfig, error) {
+	p := m.wgHostAccountPath()
+	if data, err := os.ReadFile(p); err == nil {
+		var acc WGAccountConfig
+		if jErr := json.Unmarshal(data, &acc); jErr == nil && acc.PrivateKey != "" {
+			acc.normalizeDefaults()
+			return &acc, nil
+		}
+	}
+
+	snap := m.cfg.Snapshot()
+	if _, err := os.Stat(snap.Paths.WarpscoutBin); err == nil {
+		hostWorkDir := filepath.Join(snap.Paths.DataDir, "warpscout-host")
+		if err := os.MkdirAll(hostWorkDir, 0755); err == nil {
+			cmd := exec.CommandContext(ctx, snap.Paths.WarpscoutBin, "register")
+			sysnet.ConfigureBypassCmd(cmd)
+			cmd.Dir = hostWorkDir
+			if snap.Network.BootstrapProxy != "" {
+				cmd.Env = append(os.Environ(),
+					"HTTP_PROXY="+snap.Network.BootstrapProxy,
+					"HTTPS_PROXY="+snap.Network.BootstrapProxy,
+				)
+			}
+			m.bus.Infof("usque", "Registering dedicated WARP WireGuard credential for kernel host egress (%s)", p)
+			if out, rErr := cmd.CombinedOutput(); rErr == nil {
+				wsAccPath := filepath.Join(hostWorkDir, "warpscout-account.json")
+				if wsData, readErr := os.ReadFile(wsAccPath); readErr == nil {
+					var acc WGAccountConfig
+					if json.Unmarshal(wsData, &acc) == nil && acc.PrivateKey != "" {
+						acc.normalizeDefaults()
+						_ = os.MkdirAll(filepath.Dir(p), 0755)
+						if b, mErr := json.MarshalIndent(&acc, "", "  "); mErr == nil {
+							_ = os.WriteFile(p, b, 0600)
+						}
+						return &acc, nil
+					}
+				}
+			} else {
+				m.bus.Warnf("usque", "Dedicated host WG registration failed (%v: %s), falling back to shared WG credential", rErr, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+	return m.RegisterWG(ctx)
+}
+
 func (m *Manager) warpscoutAccountPath() string {
 	snap := m.cfg.Snapshot()
 	return filepath.Join(snap.Paths.DataDir, "warpscout", "warpscout-account.json")

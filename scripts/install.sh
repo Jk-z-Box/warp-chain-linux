@@ -90,12 +90,16 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -y || warn "apt-get update 部分源更新失败，尝试继续安装依赖..."
     apt-get install -y curl tar unzip jq openssl ca-certificates python3
+    apt-get install -y --no-install-recommends wireguard-tools >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y curl tar unzip jq openssl ca-certificates python3
+    dnf install -y wireguard-tools >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1; then
     yum install -y curl tar unzip jq openssl ca-certificates python3
+    yum install -y wireguard-tools >/dev/null 2>&1 || true
   elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm curl tar unzip jq openssl ca-certificates python
+    pacman -S --noconfirm wireguard-tools >/dev/null 2>&1 || true
   else
     err "无法自动安装依赖，请手动安装: ${missing[*]}"
     exit 1
@@ -458,10 +462,12 @@ cfg = {
         "data_dir": "/var/lib/warp-chain",
         "usque_account": "/etc/warp-chain/usque-account.json",
         "wg_account": "/etc/warp-chain/wg-account.json",
+        "wg_host_account": "/etc/warp-chain/wg-host-account.json",
     },
     "warp": {
         "ip_mode": ip_mode,
         "egress_ip_mode": "dual",
+        "auto_repair_kernel": True,
         "transport_pref": trans_pref,
         "default_sni": "consumer-masque.cloudflareclient.com",
         "mtu": 1280,
@@ -473,7 +479,7 @@ cfg = {
         "tunnel_mode": "socks",
     },
     "scanner": {
-        "schema_version": 4,
+        "schema_version": 6,
         "enabled": True,
         "selection_mode": "latency",
         "scan_interval_min": 30,

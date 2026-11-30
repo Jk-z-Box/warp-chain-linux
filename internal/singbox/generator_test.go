@@ -111,6 +111,18 @@ func TestBuildConfigWithRealSingBoxCheck(t *testing.T) {
 	if out, err := exec.Command(singboxBin, "check", "-c", cfgTunPath).CombinedOutput(); err != nil {
 		t.Fatalf("sing-box check (host_egress=true) failed: %v\n%s\nConfig:\n%s", err, string(out), string(bTun))
 	}
+	inbSlice, _ := docTun["inbounds"].([]any)
+	foundMixed := false
+	for _, rawIn := range inbSlice {
+		if m, ok := rawIn.(map[string]any); ok && m["tag"] == "host-egress-in" {
+			if m["stack"] == "mixed" && m["mtu"] == 9000 {
+				foundMixed = true
+			}
+		}
+	}
+	if !foundMixed {
+		t.Fatalf("expected host-egress-in with stack=mixed and mtu=9000, got %+v", inbSlice)
+	}
 }
 
 func TestParseURIsAndShareLinks(t *testing.T) {

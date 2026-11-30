@@ -64,9 +64,12 @@ type RuntimeState struct {
 	ExitIPv6          string           `json:"exit_ipv6"`
 	ExitCountry       string           `json:"exit_country"`
 	Colo              string           `json:"colo"`
-	HostEgressEnabled bool             `json:"host_egress_enabled"`
-	HostEgressActive  bool             `json:"host_egress_active"`
-	Unlock            UnlockReport     `json:"unlock"`
+	HostEgressEnabled  bool                  `json:"host_egress_enabled"`
+	HostEgressActive   bool                  `json:"host_egress_active"`
+	HostEgressEngine   string                `json:"host_egress_engine"` // off | kernel_wg | userspace_tun
+	HostEgressEndpoint string                `json:"host_egress_endpoint"`
+	KernelWG           sysnet.KernelWGStatus `json:"kernel_wg"`
+	Unlock             UnlockReport          `json:"unlock"`
 }
 
 type Monitor struct {
@@ -104,12 +107,16 @@ type Monitor struct {
 	lastRecoveryAt      time.Time
 	lastBlacklistAt     time.Time
 	lastStackCheckAt    time.Time
-	lastExitProbeAt     time.Time
-	lastHostEgressAt    time.Time
-	lastUnlockAt        time.Time
-	lastUnlockRefreshAt time.Time
-	startedAt           time.Time
-	unlock              UnlockReport
+	lastExitProbeAt      time.Time
+	lastHostEgressAt     time.Time
+	lastUnlockAt         time.Time
+	lastUnlockRefreshAt  time.Time
+	startedAt            time.Time
+	unlock               UnlockReport
+	kernelRepairTried    bool
+	hostEgressEndpoint   string
+	lastKernelWGKey      string
+	lastKernelEgressMode string
 
 	evMu   sync.Mutex
 	evSubs map[chan map[string]any]struct{}
@@ -553,6 +560,9 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 
 	m.bus.Infof("scanner", "Activated WARP endpoint %s [colo=%s, rtt=%.1fms, reason=%s]", newLabel, probedColo, probedRTT, reason)
 	m.syncDBSlotStatuses()
+	if snap.Warp.HostEgressEnabled {
+		_ = m.SyncHostEgress(ctx)
+	}
 	m.PersistState()
 
 	go func(socks string) {
@@ -670,6 +680,7 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 	poolEps, _ := m.store.ListPoolEndpoints()
 	var eligible []store.Endpoint
 	seen := make(map[string]bool)
+	seenIP := make(map[string]bool)
 	addEligible := func(ep store.Endpoint) bool {
 		if !m.allowsEndpoint(ep, snap) || !m.canUseTransport(ep.Transport) || ep.Status == "cooldown" || ep.Status == "banned" {
 			return false
@@ -678,10 +689,11 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 			return false
 		}
 		k := endpointKey(ep)
-		if seen[k] {
+		if seen[k] || seenIP[ep.IP] {
 			return false
 		}
 		seen[k] = true
+		seenIP[ep.IP] = true
 		eligible = append(eligible, ep)
 		return true
 	}
@@ -810,12 +822,18 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 					m.mu.Unlock()
 					m.bus.Infof("scanner", "Live pool switched primary -> %s [slot=%s, RTT=%.1fms]", newLabel, best.slot.Tag, best.ep.TunRTTMs)
 					m.refreshDualStackExit(ctx)
+					if snap.Warp.HostEgressEnabled {
+						_ = m.SyncHostEgress(ctx)
+					}
 				}
 			}
 		}
 	}
 
 	m.syncDBSlotStatuses()
+	if snap.Warp.HostEgressEnabled && sysnet.HostEgressEngine() == "off" {
+		_ = m.SyncHostEgress(ctx)
+	}
 	m.PersistState()
 }
 
@@ -987,6 +1005,9 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 		}
 		if switched {
 			m.syncDBSlotStatuses()
+			if snap.Warp.HostEgressEnabled {
+				_ = m.SyncHostEgress(ctx)
+			}
 		}
 	} else if primaryOut != nil && primaryOut.evicted {
 		m.failoverFromPrimary(ctx, *primaryOut.ep)
@@ -1778,6 +1799,7 @@ func (m *Monitor) State() RuntimeState {
 	exitIPv6 := m.exitIPv6
 	exitCountry := m.exitCountry
 	colo := m.colo
+	heEndpoint := m.hostEgressEndpoint
 	m.mu.Unlock()
 
 	slots := m.usque.Slots()
@@ -1801,52 +1823,216 @@ func (m *Monitor) State() RuntimeState {
 
 	_, _, _, poolStats := m.PoolSnapshot()
 
+	engine := sysnet.HostEgressEngine()
 	return RuntimeState{
-		UpdatedAt:         time.Now().Unix(),
-		Version:           m.version,
-		Singbox:           m.singbox.Status(),
-		Slots:             slots,
-		ActiveEP:          activeEP,
-		StandbyEP:         standbyEP,
-		Pool:              poolStats,
-		Scan:              scan,
-		WARPRegistered:    m.usque.HasAccount(),
-		WGRegistered:      m.usque.HasWGAccount(),
-		ExitIP:            exitIP,
-		ExitIPv4:          exitIPv4,
-		ExitIPv6:          exitIPv6,
-		ExitCountry:       exitCountry,
-		Colo:              colo,
-		HostEgressEnabled: snap.Warp.HostEgressEnabled,
-		HostEgressActive:  sysnet.HostEgressActive(),
-		Unlock:            m.UnlockSnapshot(),
+		UpdatedAt:          time.Now().Unix(),
+		Version:            m.version,
+		Singbox:            m.singbox.Status(),
+		Slots:              slots,
+		ActiveEP:           activeEP,
+		StandbyEP:          standbyEP,
+		Pool:               poolStats,
+		Scan:               scan,
+		WARPRegistered:     m.usque.HasAccount(),
+		WGRegistered:       m.usque.HasWGAccount(),
+		ExitIP:             exitIP,
+		ExitIPv4:           exitIPv4,
+		ExitIPv6:           exitIPv6,
+		ExitCountry:        exitCountry,
+		Colo:               colo,
+		HostEgressEnabled:  snap.Warp.HostEgressEnabled,
+		HostEgressActive:   engine != "off",
+		HostEgressEngine:   engine,
+		HostEgressEndpoint: heEndpoint,
+		KernelWG:           sysnet.InspectKernelWG(),
+		Unlock:             m.UnlockSnapshot(),
 	}
 }
 
+func (m *Monitor) pickBestWGEndpoint(snap config.ConfigData) *store.Endpoint {
+	if p := m.usque.PrimaryInfo(); p != nil && p.State == usque.SlotReady && p.Endpoint != nil &&
+		p.Endpoint.Transport == "wg" && m.allowsEndpoint(*p.Endpoint, snap) {
+		cp := *p.Endpoint
+		return &cp
+	}
+	var readyWG []store.Endpoint
+	for _, sl := range m.usque.ReadyPoolSlots() {
+		if sl.Endpoint != nil && sl.Endpoint.Transport == "wg" && m.allowsEndpoint(*sl.Endpoint, snap) {
+			readyWG = append(readyWG, *sl.Endpoint)
+		}
+	}
+	if len(readyWG) > 0 {
+		sort.Slice(readyWG, func(i, j int) bool {
+			return CompareEndpoints(readyWG[i], readyWG[j], snap.Scanner)
+		})
+		cp := readyWG[0]
+		return &cp
+	}
+	eps, _ := m.store.ListEndpoints("verified", "wg", 50)
+	for _, ep := range eps {
+		if ep.Transport == "wg" && m.allowsEndpoint(ep, snap) && IsValidEndpoint(epAddrOrZero(ep.IP), ep.Transport) {
+			cp := ep
+			return &cp
+		}
+	}
+	return nil
+}
+
+// TriggerKernelWGRepair installs missing wireguard-tools / wireguard-dkms when possible,
+// and upgrades warp0 to kernel_wg if host egress is enabled.
+func (m *Monitor) TriggerKernelWGRepair(ctx context.Context) (sysnet.KernelWGStatus, error) {
+	st, err := sysnet.RepairKernelWG(ctx, func(f string, a ...any) {
+		m.bus.Infof("core", f, a...)
+	})
+	if err != nil {
+		m.bus.Warnf("core", "内核 WireGuard 修复结果: %v (%s)", err, st.LastRepairDetail)
+	} else {
+		m.bus.Infof("core", "%s", st.LastRepairDetail)
+	}
+	if st.Supported && m.cfg.Snapshot().Warp.HostEgressEnabled {
+		if syncErr := m.SyncHostEgress(ctx); syncErr != nil {
+			m.bus.Warnf("core", "修复后升级内核 WG 出口失败: %v", syncErr)
+		}
+	}
+	m.PersistState()
+	return sysnet.InspectKernelWG(), err
+}
+
 // SyncHostEgress aligns Linux policy routing (table 51888 -> warp0) with warp.host_egress_enabled.
-// Policy routing is only activated once at least one WARP slot is ready so host networking is never blackholed.
+// Uses native Linux kernel WireGuard (zero-copy) when available and WG is allowed, with automatic
+// auto-repair (when enabled) and seamless fallback to optimized mixed userspace TUN.
 func (m *Monitor) SyncHostEgress(ctx context.Context) error {
 	m.hostEgressMu.Lock()
 	defer m.hostEgressMu.Unlock()
 
 	snap := m.cfg.Snapshot()
+	primaryTag := "warp-slot-1"
+	if p := m.usque.PrimaryInfo(); p != nil && p.Tag != "" {
+		primaryTag = p.Tag
+	}
+
 	if !snap.Warp.HostEgressEnabled {
-		if err := sysnet.CleanupHostEgress(); err != nil {
+		err := sysnet.CleanupHostEgress()
+		m.mu.Lock()
+		m.hostEgressEndpoint = ""
+		m.lastKernelWGKey = ""
+		m.lastKernelEgressMode = ""
+		m.mu.Unlock()
+		if m.singbox.UseHostTUN() {
+			m.singbox.SetUseHostTUN(false)
+			_ = m.singbox.GenerateAndApply(ctx, primaryTag)
+		}
+		return err
+	}
+
+	wantKernel := (snap.Warp.TransportPref == "" || snap.Warp.TransportPref == "auto" || snap.Warp.TransportPref == "wg") &&
+		len(snap.Warp.WGReserved) == 0 && m.usque.HasWGAccount()
+
+	if wantKernel {
+		if wgEP := m.pickBestWGEndpoint(snap); wgEP != nil {
+			kwg := sysnet.InspectKernelWG()
+			if !kwg.Supported {
+				m.mu.Lock()
+				alreadyTried := m.kernelRepairTried
+				if kwg.CanAutoRepair && snap.Warp.AutoRepairKernel && !alreadyTried && !kwg.Repairing {
+					m.kernelRepairTried = true
+					m.mu.Unlock()
+					m.bus.Infof("core", "检测到系统缺少完整内核 WireGuard 支持 (%s/%s)，启动后台自动修复；修复完成前先启用混合用户态出口...", kwg.DistroID, kwg.KernelVersion)
+					go func() {
+						rCtx, rCancel := context.WithTimeout(context.Background(), 4*time.Minute)
+						defer rCancel()
+						_, _ = m.TriggerKernelWGRepair(rCtx)
+					}()
+				} else {
+					m.mu.Unlock()
+				}
+			} else {
+				// Release Hub sing-box warp0 TUN before creating kernel WireGuard warp0.
+				if m.singbox.UseHostTUN() {
+					m.singbox.SetUseHostTUN(false)
+					_ = m.singbox.GenerateAndApply(ctx, primaryTag)
+				}
+				acc, accErr := m.usque.EnsureHostWGAccount(ctx)
+				if accErr == nil && acc != nil && acc.PrivateKey != "" {
+					epLabel := fmt.Sprintf("%s:%d (wg)", wgEP.IP, wgEP.Port)
+					m.mu.Lock()
+					sameBase := sysnet.HostEgressEngine() == "kernel_wg" &&
+						m.lastKernelWGKey == acc.PrivateKey &&
+						m.lastKernelEgressMode == snap.Warp.EgressIPMode
+					prevEndpoint := m.hostEgressEndpoint
+					m.mu.Unlock()
+
+					var kErr error
+					if sameBase {
+						if prevEndpoint != epLabel {
+							kErr = sysnet.UpdateKernelWGEndpoint(acc.PeerPublicKey, wgEP.IP, wgEP.Port)
+						}
+					} else {
+						mtu := snap.Warp.WGMTU
+						if mtu <= 0 {
+							mtu = snap.Warp.MTU
+						}
+						if mtu <= 0 {
+							mtu = 1280
+						}
+						kErr = sysnet.ApplyKernelWGHostEgress(ctx, sysnet.KernelWGConfig{
+							PrivateKey:    acc.PrivateKey,
+							PeerPublicKey: acc.PeerPublicKey,
+							EndpointIP:    wgEP.IP,
+							EndpointPort:  wgEP.Port,
+							AddressV4:     acc.IPv4,
+							AddressV6:     acc.IPv6,
+							MTU:           mtu,
+							EgressMode:    snap.Warp.EgressIPMode,
+						})
+					}
+					if kErr == nil {
+						m.mu.Lock()
+						m.lastKernelWGKey = acc.PrivateKey
+						m.lastKernelEgressMode = snap.Warp.EgressIPMode
+						m.hostEgressEndpoint = epLabel
+						m.mu.Unlock()
+						if prevEndpoint != epLabel || !sameBase {
+							m.bus.Infof("core", "VPS 宿主机默认出口已启用内核 WireGuard 极速通道 (warp0 -> %s, egress=%s, Tailscale/LAN 已旁路)",
+								epLabel, snap.Warp.EgressIPMode)
+						}
+						return nil
+					}
+					m.bus.Warnf("core", "内核 WireGuard 宿主机出口应用失败，回退混合用户态 TUN: %v", kErr)
+				}
+			}
+		}
+	}
+
+	// Fallback: optimized sing-box mixed TUN + mtu 9000
+	_ = sysnet.DeleteKernelWGInterface()
+	m.mu.Lock()
+	m.lastKernelWGKey = ""
+	m.lastKernelEgressMode = ""
+	m.mu.Unlock()
+
+	if !m.singbox.UseHostTUN() {
+		m.singbox.SetUseHostTUN(true)
+		if err := m.singbox.GenerateAndApply(ctx, primaryTag); err != nil {
 			return err
 		}
-		return nil
 	}
 
 	p := m.usque.PrimaryInfo()
 	if p == nil || p.State != usque.SlotReady {
-		// Ensure we don't leave a blackhole default route if no WARP slot is ready yet.
 		return nil
 	}
 	if err := sysnet.ApplyHostEgress(ctx, snap.Warp.EgressIPMode); err != nil {
 		return err
 	}
-	m.bus.Infof("core", "VPS host default dual-stack egress via %s enabled (egress=%s, Tailscale/LAN/host-IPs bypassed)",
-		sysnet.HostEgressIface, snap.Warp.EgressIPMode)
+	epLabel := ""
+	if p.Endpoint != nil {
+		epLabel = fmt.Sprintf("%s:%d (%s)", p.Endpoint.IP, p.Endpoint.Port, p.Endpoint.Transport)
+	}
+	m.mu.Lock()
+	m.hostEgressEndpoint = epLabel
+	m.mu.Unlock()
+	m.bus.Infof("core", "VPS 宿主机默认出口已启用混合用户态通道 (warp0 -> %s, stack=mixed, mtu=9000, egress=%s)", epLabel, snap.Warp.EgressIPMode)
 	return nil
 }
 
