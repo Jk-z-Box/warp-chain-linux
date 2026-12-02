@@ -74,14 +74,18 @@ var AllUnlockServices = []unlockServiceMeta{
 }
 
 var (
-	reGeminiRegion  = regexp.MustCompile(`2,1,200,"([A-Z]{2,3})"`)
-	reYouTubeGL     = regexp.MustCompile(`"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"`)
-	reNetflixLocale = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:-[a-z]{2})?/title/`)
-	reDisneyLocale  = regexp.MustCompile(`/([a-z]{2})-([a-z]{2})(?:/|$|\?)`)
+	reGeminiRegion     = regexp.MustCompile(`2,1,200,"([A-Z]{2,3})"`)
+	reYouTubeGL        = regexp.MustCompile(`"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"`)
+	reNetflixLocale    = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:-[a-z]{2})?/title/`)
+	reNetflixBareTitle = regexp.MustCompile(`netflix\.com/title/`)
 
 	blockedTraceLocs = map[string]bool{
 		"CN": true, "HK": true, "MO": true, "RU": true, "BY": true,
 		"KP": true, "IR": true, "SY": true, "CU": true,
+	}
+	blockedYouTubeLocs = map[string]bool{
+		"CN": true, "RU": true, "BY": true, "KP": true, "IR": true,
+		"SY": true, "CU": true,
 	}
 	blockedISO3Regions = map[string]string{
 		"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
@@ -93,6 +97,14 @@ var (
 		"NLD": "NL", "IND": "IN", "THA": "TH", "MYS": "MY", "PHL": "PH",
 		"IDN": "ID", "VNM": "VN", "BRA": "BR", "MEX": "MX", "ITA": "IT",
 		"ESP": "ES", "POL": "PL", "TUR": "TR",
+		"SWE": "SE", "FIN": "FI", "NOR": "NO", "DNK": "DK", "CHE": "CH",
+		"AUT": "AT", "BEL": "BE", "IRL": "IE", "PRT": "PT", "GRC": "GR",
+		"CZE": "CZ", "ROU": "RO", "HUN": "HU", "BGR": "BG", "HRV": "HR",
+		"SVK": "SK", "SVN": "SI", "LTU": "LT", "LVA": "LV", "EST": "EE",
+		"LUX": "LU", "ISL": "IS", "UKR": "UA", "NZL": "NZ", "ARE": "AE",
+		"SAU": "SA", "ISR": "IL", "ZAF": "ZA", "ARG": "AR", "CHL": "CL",
+		"COL": "CO", "PER": "PE", "KAZ": "KZ", "PAK": "PK", "BGD": "BD",
+		"LKA": "LK", "EGY": "EG", "NGA": "NG",
 		"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
 		"IRN": "IR", "PRK": "KP", "SYR": "SY", "CUB": "CU",
 	}
@@ -401,6 +413,26 @@ func stackShortSummary(s StackUnlockResult) string {
 	}
 }
 
+func combineStackRegions(r4, r6 string) string {
+	r4 = strings.TrimSpace(r4)
+	r6 = strings.TrimSpace(r6)
+	switch {
+	case r4 != "" && r6 != "" && r4 != r6:
+		return r4 + "/" + r6
+	case r4 != "":
+		return r4
+	default:
+		return r6
+	}
+}
+
+func effectiveFailedStackRegion(s StackUnlockResult) string {
+	if s.Status == "error" || s.Status == "unsupported" || s.Status == "untested" {
+		return ""
+	}
+	return s.Region
+}
+
 func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, egressMode, stackPolicy string) ServiceUnlockResult {
 	out := ServiceUnlockResult{
 		ID:       meta.ID,
@@ -432,35 +464,47 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 	}
 
 	out.Unlocked = evalDualStackPass(v4, v6, stackPolicy)
-	if v4.Region != "" {
-		out.Region = v4.Region
-	} else {
-		out.Region = v6.Region
-	}
 	out.Detail = fmt.Sprintf("v4:%s | v6:%s", stackShortSummary(v4), stackShortSummary(v6))
+
+	switch stackPolicy {
+	case "ipv6":
+		if v6.Status != "untested" && v6.Status != "" {
+			out.Status = v6.Status
+			out.Region = v6.Region
+		} else {
+			out.Status = v4.Status
+			out.Region = v4.Region
+		}
+		return out
+	case "ipv4":
+		if v4.Status != "untested" && v4.Status != "" {
+			out.Status = v4.Status
+			out.Region = v4.Region
+		} else {
+			out.Status = v6.Status
+			out.Region = v6.Region
+		}
+		return out
+	}
 
 	switch {
 	case v4.Unlocked && v6.Unlocked:
 		out.Status = "unlocked"
-	case v4.Unlocked || v6.Unlocked:
-		switch stackPolicy {
-		case "both":
+		out.Region = combineStackRegions(v4.Region, v6.Region)
+	case v4.Unlocked:
+		if stackPolicy == "both" {
 			out.Status = "partial"
-		case "ipv4":
-			if v4.Unlocked {
-				out.Status = "unlocked"
-			} else {
-				out.Status = v4.Status
-			}
-		case "ipv6":
-			if v6.Unlocked {
-				out.Status = "unlocked"
-			} else {
-				out.Status = v6.Status
-			}
-		default: // either
+		} else {
 			out.Status = "unlocked"
 		}
+		out.Region = v4.Region
+	case v6.Unlocked:
+		if stackPolicy == "both" {
+			out.Status = "partial"
+		} else {
+			out.Status = "unlocked"
+		}
+		out.Region = v6.Region
 	default:
 		if v4.Status == "originals_only" || v6.Status == "originals_only" {
 			out.Status = "originals_only"
@@ -470,6 +514,10 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 			out.Status = "unsupported"
 		} else {
 			out.Status = "error"
+		}
+		out.Region = combineStackRegions(effectiveFailedStackRegion(v4), effectiveFailedStackRegion(v6))
+		if out.Region == "" {
+			out.Region = combineStackRegions(v4.Region, v6.Region)
 		}
 	}
 	return out
@@ -589,7 +637,7 @@ func probeGemini(ctx context.Context, socksAddr string, ipVer int, timeout time.
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1500*1024))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	_ = resp.Body.Close()
 	if err != nil {
 		res.Detail = err.Error()
@@ -620,10 +668,10 @@ func parseGeminiBody(statusCode int, body string) (status string, unlocked bool,
 		return "blocked", false, region, "not available in region"
 	}
 	if hasFlag || (statusCode == 200 && iso != "") {
-		if region == "" {
-			region = "US"
+		if region != "" {
+			return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
 		}
-		return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
+		return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
 	}
 	if statusCode >= 400 {
 		return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
@@ -631,69 +679,104 @@ func parseGeminiBody(statusCode int, body string) (status string, unlocked bool,
 	return "error", false, region, "region marker missing"
 }
 
-func parseNetflixOriginRegion(hdr string) string {
-	if hdr == "" {
-		return "US"
+func parseNetflixRegion(urls ...string) string {
+	for _, u := range urls {
+		if u == "" {
+			continue
+		}
+		if m := reNetflixLocale.FindStringSubmatch(strings.ToLower(u)); len(m) == 2 {
+			return strings.ToUpper(m[1])
+		}
 	}
-	if m := reNetflixLocale.FindStringSubmatch(strings.ToLower(hdr)); len(m) == 2 {
-		return strings.ToUpper(m[1])
+	for _, u := range urls {
+		if u == "" {
+			continue
+		}
+		if reNetflixBareTitle.MatchString(strings.ToLower(u)) {
+			return "US"
+		}
 	}
-	return "US"
+	return ""
 }
 
 func probeNetflix(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
-	doReq := func(url string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
+	doReq := func(rawURL string) (statusCode int, finalURL, xOrigURL string, err error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return 0, "", "", err
 		}
 		req.Header.Set("User-Agent", unlockUserAgent)
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 		resp, err := c.Do(req)
 		if err != nil {
-			return nil, err
+			return 0, "", "", err
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
 		_ = resp.Body.Close()
-		return resp, nil
+		final := rawURL
+		if resp.Request != nil && resp.Request.URL != nil {
+			final = resp.Request.URL.String()
+		}
+		return resp.StatusCode, final, resp.Header.Get("X-Originating-Url"), nil
 	}
 
-	resp, err := doReq("https://www.netflix.com/title/81280792")
+	isUnsupportedURL := func(urls ...string) bool {
+		for _, u := range urls {
+			low := strings.ToLower(u)
+			if strings.Contains(low, "unsupported") || strings.Contains(low, "notavailable") {
+				return true
+			}
+		}
+		return false
+	}
+
+	code, finalURL, xOrig, err := doReq("https://www.netflix.com/title/81280792")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	if resp.StatusCode == 200 || resp.StatusCode == 301 || resp.StatusCode == 302 {
-		loc := strings.ToLower(resp.Header.Get("Location"))
-		if strings.Contains(loc, "unsupported") || strings.Contains(loc, "notavailable") {
+	if code == 404 {
+		// Try a second non-originals title in case the first title was delisted in this region
+		if code2, final2, xOrig2, err2 := doReq("https://www.netflix.com/title/70143836"); err2 == nil && code2 != 404 {
+			code, finalURL, xOrig = code2, final2, xOrig2
+		}
+	}
+	if code == 200 || code == 301 || code == 302 {
+		if isUnsupportedURL(finalURL, xOrig) {
 			res.Status = "blocked"
 			res.Detail = "unsupported region"
 			return
 		}
 		res.Status = "unlocked"
 		res.Unlocked = true
-		res.Region = parseNetflixOriginRegion(resp.Header.Get("X-Originating-Url"))
-		res.Detail = fmt.Sprintf("Full library (HTTP %d)", resp.StatusCode)
+		res.Region = parseNetflixRegion(xOrig, finalURL)
+		if res.Region != "" {
+			res.Detail = fmt.Sprintf("Full library (HTTP %d, %s)", code, res.Region)
+		} else {
+			res.Detail = fmt.Sprintf("Full library (HTTP %d)", code)
+		}
 		return
 	}
-	if resp.StatusCode == 404 {
-		origResp, err2 := doReq("https://www.netflix.com/title/80018499")
+	if code == 404 {
+		origCode, origFinal, origXOrig, err2 := doReq("https://www.netflix.com/title/80018499")
 		if err2 != nil {
 			markProbeNetworkError(res, err2, ipVer)
 			return
 		}
-		if origResp.StatusCode == 200 || origResp.StatusCode == 301 || origResp.StatusCode == 302 {
+		if (origCode == 200 || origCode == 301 || origCode == 302) && !isUnsupportedURL(origFinal, origXOrig) {
 			res.Status = "originals_only"
 			res.Unlocked = false
-			res.Region = parseNetflixOriginRegion(origResp.Header.Get("X-Originating-Url"))
+			res.Region = parseNetflixRegion(origXOrig, origFinal)
 			res.Detail = "Originals only (non-originals HTTP 404)"
 			return
 		}
 		res.Status = "blocked"
-		res.Detail = fmt.Sprintf("HTTP %d/%d", resp.StatusCode, origResp.StatusCode)
+		res.Detail = fmt.Sprintf("HTTP %d/%d", code, origCode)
 		return
 	}
 	res.Status = "blocked"
-	res.Detail = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	res.Detail = fmt.Sprintf("HTTP %d", code)
 }
 
 func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool, region, detail string) {
@@ -701,16 +784,23 @@ func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool
 		region = m[1]
 	}
 	lower := strings.ToLower(body)
-	if strings.Contains(lower, "youtube premium is not available in your country") ||
-		strings.Contains(lower, "this offer is not available") ||
-		blockedTraceLocs[region] {
+	unavailableText := strings.Contains(lower, "youtube premium is not available in your country") ||
+		strings.Contains(lower, "this offer is not available")
+	if unavailableText || blockedYouTubeLocs[region] {
+		if unavailableText && region == "US" {
+			// Google sets GL="US" as a locale fallback on sanctioned/unlisted regions (e.g. CN/IR)
+			return "blocked", false, "", "Premium not available in country (GL fallback US)"
+		}
 		return "blocked", false, region, "Premium not available in country"
 	}
 	if statusCode == 200 && region != "" {
 		return "unlocked", true, region, fmt.Sprintf("HTTP 200 (GL=%s)", region)
 	}
 	if statusCode == 200 {
-		return "unlocked", true, "US", "HTTP 200"
+		if strings.Contains(lower, "consent.youtube.com") || strings.Contains(lower, "unusual traffic") {
+			return "error", false, "", "consent/captcha page"
+		}
+		return "unlocked", true, "", "HTTP 200"
 	}
 	return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
 }
@@ -724,6 +814,7 @@ func probeYouTube(ctx context.Context, socksAddr string, ipVer int, timeout time
 	}
 	req.Header.Set("User-Agent", unlockUserAgent)
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Cookie", "SOCS=CAI")
 	resp, err := c.Do(req)
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
@@ -742,39 +833,123 @@ func probeYouTube(ctx context.Context, socksAddr string, ipVer int, timeout time
 	res.Detail = detail
 }
 
-func parseDisneyLocation(statusCode int, location string) (status string, unlocked bool, region, detail string) {
-	low := strings.ToLower(location)
-	if statusCode == 403 || statusCode == 451 || strings.Contains(low, "unavailable") || strings.Contains(low, "unsupported") {
-		return "blocked", false, "", fmt.Sprintf("HTTP %d unavailable", statusCode)
+const (
+	disneyBAMGridURL     = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+	disneyBAMGridAuth    = "ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84"
+	disneyBAMGridPayload = `{"query":"mutation registerDevice($input: RegisterDeviceInput!) { registerDevice(registerDevice: $input) { grant { grantType assertion } } }","variables":{"input":{"applicationRuntime":"chrome","attributes":{"browserName":"chrome","browserVersion":"131.0.0.0","manufacturer":"apple","model":null,"operatingSystem":"macintosh","operatingSystemVersion":"10.15.7","osDeviceIds":[]},"deviceFamily":"browser","deviceLanguage":"en","deviceProfile":"macosx"}}}`
+)
+
+func parseDisneyBAMGridResponse(statusCode int, body []byte) (status string, unlocked bool, region, detail string) {
+	var parsed struct {
+		Data *struct {
+			RegisterDevice *struct {
+				Grant *struct {
+					Assertion string `json:"assertion"`
+				} `json:"grant"`
+			} `json:"registerDevice"`
+		} `json:"data"`
+		Errors []struct {
+			Message    string `json:"message"`
+			Extensions *struct {
+				Code string `json:"code"`
+			} `json:"extensions"`
+		} `json:"errors"`
+		Extensions *struct {
+			SDK *struct {
+				Session *struct {
+					InSupportedLocation *bool `json:"inSupportedLocation"`
+					Location            *struct {
+						CountryCode string `json:"countryCode"`
+					} `json:"location"`
+				} `json:"session"`
+			} `json:"sdk"`
+		} `json:"extensions"`
 	}
-	if m := reDisneyLocale.FindStringSubmatch(low); len(m) == 3 {
-		region = strings.ToUpper(m[2])
-	}
-	if statusCode == 200 || (statusCode >= 300 && statusCode < 400) {
-		if region == "" {
-			region = "US"
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		if statusCode == 403 || statusCode == 451 {
+			return "blocked", false, "", fmt.Sprintf("HTTP %d blocked", statusCode)
 		}
-		return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
+		return "error", false, "", fmt.Sprintf("HTTP %d invalid BAMGrid JSON", statusCode)
 	}
-	return "blocked", false, "", fmt.Sprintf("HTTP %d", statusCode)
+
+	var sessInSupported *bool
+	if parsed.Extensions != nil && parsed.Extensions.SDK != nil && parsed.Extensions.SDK.Session != nil {
+		sess := parsed.Extensions.SDK.Session
+		sessInSupported = sess.InSupportedLocation
+		if sess.Location != nil {
+			region = strings.ToUpper(strings.TrimSpace(sess.Location.CountryCode))
+		}
+	}
+
+	if len(parsed.Errors) > 0 {
+		errCode := ""
+		if parsed.Errors[0].Extensions != nil {
+			errCode = parsed.Errors[0].Extensions.Code
+		}
+		combined := strings.ToLower(parsed.Errors[0].Message + " " + errCode)
+		if strings.Contains(combined, "forbidden") ||
+			strings.Contains(combined, "unauthorized") ||
+			strings.Contains(combined, "unsupported") ||
+			strings.Contains(combined, "location") ||
+			strings.Contains(combined, "geo") ||
+			strings.Contains(combined, "region") ||
+			strings.Contains(combined, "blocked") {
+			codeTag := errCode
+			if codeTag == "" {
+				codeTag = "Forbidden location"
+			}
+			return "blocked", false, region, fmt.Sprintf("BAMGrid blocked (%s)", codeTag)
+		}
+	}
+
+	if sessInSupported != nil {
+		if *sessInSupported {
+			if region != "" {
+				return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
+			}
+			return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
+		}
+		if region != "" {
+			return "blocked", false, region, fmt.Sprintf("unsupported location (%s)", region)
+		}
+		return "blocked", false, "", "unsupported location"
+	}
+
+	if parsed.Data != nil && parsed.Data.RegisterDevice != nil && parsed.Data.RegisterDevice.Grant != nil && parsed.Data.RegisterDevice.Grant.Assertion != "" {
+		if region != "" {
+			return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
+		}
+		return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
+	}
+
+	if statusCode == 400 || statusCode == 403 || statusCode == 451 {
+		return "blocked", false, region, fmt.Sprintf("HTTP %d blocked", statusCode)
+	}
+	return "error", false, region, fmt.Sprintf("HTTP %d unexpected response", statusCode)
 }
 
 func probeDisney(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
 	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.disneyplus.com/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, disneyBAMGridURL, strings.NewReader(disneyBAMGridPayload))
 	if err != nil {
 		res.Detail = err.Error()
 		return
 	}
 	req.Header.Set("User-Agent", unlockUserAgent)
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", disneyBAMGridAuth)
 	resp, err := c.Do(req)
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
 	_ = resp.Body.Close()
-	status, unlocked, region, detail := parseDisneyLocation(resp.StatusCode, resp.Header.Get("Location"))
+	if err != nil {
+		res.Detail = err.Error()
+		return
+	}
+	status, unlocked, region, detail := parseDisneyBAMGridResponse(resp.StatusCode, b)
 	res.Status = status
 	res.Unlocked = unlocked
 	res.Region = region

@@ -16,13 +16,31 @@ func TestUnlockParsers(t *testing.T) {
 	if ok2 || st2 != "blocked" || reg2 != "CN" {
 		t.Fatalf("expected Gemini CHN blocked, got status=%s ok=%v reg=%s", st2, ok2, reg2)
 	}
+	st3, ok3, reg3, _ := parseGeminiBody(200, `window.WIZ = [2,1,200,"SGP"];`)
+	if !ok3 || st3 != "unlocked" || reg3 != "SG" {
+		t.Fatalf("expected Gemini SGP unlocked, got status=%s ok=%v reg=%s", st3, ok3, reg3)
+	}
+	st4, ok4, reg4, _ := parseGeminiBody(200, `window.WIZ = [2,1,200,"SWE"];`)
+	if !ok4 || st4 != "unlocked" || reg4 != "SE" {
+		t.Fatalf("expected Gemini SWE unlocked SE, got status=%s ok=%v reg=%s", st4, ok4, reg4)
+	}
+	st5, ok5, reg5, _ := parseGeminiBody(200, `[45631641,null,true]`)
+	if !ok5 || st5 != "unlocked" || reg5 != "" {
+		t.Fatalf("expected Gemini flag without ISO to leave region empty, got status=%s ok=%v reg=%q", st5, ok5, reg5)
+	}
 
 	// Netflix
-	if r := parseNetflixOriginRegion("http://www.netflix.com/sg/title/81280792"); r != "SG" {
-		t.Fatalf("expected SG netflix region, got %s", r)
+	if r := parseNetflixRegion("http://www.netflix.com/title/81280792", "https://www.netflix.com/sg/title/81280792"); r != "SG" {
+		t.Fatalf("expected SG netflix region from final URL, got %q", r)
 	}
-	if r := parseNetflixOriginRegion("http://www.netflix.com/title/81280792"); r != "US" {
-		t.Fatalf("expected default US netflix region, got %s", r)
+	if r := parseNetflixRegion("", "https://www.netflix.com/nl-en/title/81280792"); r != "NL" {
+		t.Fatalf("expected NL netflix region from nl-en locale, got %q", r)
+	}
+	if r := parseNetflixRegion("http://www.netflix.com/title/81280792", "https://www.netflix.com/title/81280792"); r != "US" {
+		t.Fatalf("expected US netflix region for bare /title/ URL, got %q", r)
+	}
+	if r := parseNetflixRegion(""); r != "" {
+		t.Fatalf("expected empty netflix region when URL is empty, got %q", r)
 	}
 
 	// YouTube
@@ -30,19 +48,94 @@ func TestUnlockParsers(t *testing.T) {
 	if !ytOK || ytSt != "unlocked" || ytReg != "JP" {
 		t.Fatalf("expected YT JP unlocked, got %s %v %s", ytSt, ytOK, ytReg)
 	}
-	ytSt2, ytOK2, _, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"US"} YouTube Premium is not available in your country`)
-	if ytOK2 || ytSt2 != "blocked" {
-		t.Fatalf("expected YT blocked despite GL=US when unavailable text present, got %s %v", ytSt2, ytOK2)
+	ytHK, ytHKOK, ytHKReg, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"HK"}`)
+	if !ytHKOK || ytHK != "unlocked" || ytHKReg != "HK" {
+		t.Fatalf("expected YT HK unlocked, got %s %v %s", ytHK, ytHKOK, ytHKReg)
+	}
+	ytSt2, ytOK2, ytReg2, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"US"} YouTube Premium is not available in your country`)
+	if ytOK2 || ytSt2 != "blocked" || ytReg2 != "" {
+		t.Fatalf("expected YT blocked with cleared fallback US region, got %s %v reg=%q", ytSt2, ytOK2, ytReg2)
+	}
+	ytRU, ytRUOK, ytRUReg, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"RU"} YouTube Premium is not available in your country`)
+	if ytRUOK || ytRU != "blocked" || ytRUReg != "RU" {
+		t.Fatalf("expected YT RU blocked preserving RU, got %s %v reg=%q", ytRU, ytRUOK, ytRUReg)
+	}
+	ytNoGL, ytNoGLOK, ytNoGLReg, _ := parseYouTubeBody(200, `<html>ok</html>`)
+	if !ytNoGLOK || ytNoGL != "unlocked" || ytNoGLReg != "" {
+		t.Fatalf("expected YT HTTP 200 without GL to keep region empty, got %s %v reg=%q", ytNoGL, ytNoGLOK, ytNoGLReg)
 	}
 
-	// Disney+
-	dSt, dOK, dReg, _ := parseDisneyLocation(302, "https://www.disneyplus.com/en-sg")
+	// Disney+ BAMGrid
+	dSt, dOK, dReg, _ := parseDisneyBAMGridResponse(200, []byte(`{"data":{"registerDevice":{"grant":{"assertion":"abc"}}},"extensions":{"sdk":{"session":{"inSupportedLocation":true,"location":{"countryCode":"SG"}}}}}`))
 	if !dOK || dSt != "unlocked" || dReg != "SG" {
-		t.Fatalf("expected Disney SG unlocked, got %s %v %s", dSt, dOK, dReg)
+		t.Fatalf("expected Disney SG unlocked, got %s %v %q", dSt, dOK, dReg)
 	}
-	dSt2, dOK2, _, _ := parseDisneyLocation(302, "https://www.disneyplus.com/welcome/unavailable")
-	if dOK2 || dSt2 != "blocked" {
-		t.Fatalf("expected Disney unavailable blocked, got %s %v", dSt2, dOK2)
+	dSt2, dOK2, dReg2, _ := parseDisneyBAMGridResponse(200, []byte(`{"data":null,"errors":[{"message":"Forbidden location","extensions":{"code":"token.service.unauthorized.client"}}],"extensions":{"sdk":{"session":null}}}`))
+	if dOK2 || dSt2 != "blocked" || dReg2 != "" {
+		t.Fatalf("expected Disney Forbidden location blocked, got %s %v %q", dSt2, dOK2, dReg2)
+	}
+	dSt3, dOK3, dReg3, _ := parseDisneyBAMGridResponse(200, []byte(`{"extensions":{"sdk":{"session":{"inSupportedLocation":false,"location":{"countryCode":"RU"}}}}}`))
+	if dOK3 || dSt3 != "blocked" || dReg3 != "RU" {
+		t.Fatalf("expected Disney RU unsupported blocked, got %s %v %q", dSt3, dOK3, dReg3)
+	}
+}
+
+func TestAggregateDualStackUnlock(t *testing.T) {
+	meta := unlockServiceMeta{ID: "gemini", Name: "Google Gemini", Category: "ai"}
+
+	// stackPolicy=ipv6 must show v6 status & region, never bleed v4 blocked CN
+	resV6 := aggregateDualStackUnlock(
+		meta,
+		StackUnlockResult{Status: "blocked", Unlocked: false, Region: "CN"},
+		StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "SG"},
+		"dual", "ipv6",
+	)
+	if !resV6.Unlocked || resV6.Status != "unlocked" || resV6.Region != "SG" {
+		t.Fatalf("ipv6 policy bled wrong status/region: %+v", resV6)
+	}
+
+	// stackPolicy=ipv6 when v6 errored must report v6 error and empty region
+	resV6Err := aggregateDualStackUnlock(
+		meta,
+		StackUnlockResult{Status: "blocked", Unlocked: false, Region: "CN"},
+		StackUnlockResult{Status: "error", Unlocked: false, Region: ""},
+		"dual", "ipv6",
+	)
+	if resV6Err.Unlocked || resV6Err.Status != "error" || resV6Err.Region != "" {
+		t.Fatalf("ipv6 error policy bled v4: %+v", resV6Err)
+	}
+
+	// stackPolicy=either must take unlocked stack region (NL), not blocked v4 (IR)
+	resEither := aggregateDualStackUnlock(
+		meta,
+		StackUnlockResult{Status: "blocked", Unlocked: false, Region: "IR"},
+		StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "NL"},
+		"dual", "either",
+	)
+	if !resEither.Unlocked || resEither.Status != "unlocked" || resEither.Region != "NL" {
+		t.Fatalf("either policy bled blocked v4 region: %+v", resEither)
+	}
+
+	// stackPolicy=both with differing unlocked regions combines v4/v6
+	resBoth := aggregateDualStackUnlock(
+		meta,
+		StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "US"},
+		StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "SG"},
+		"dual", "both",
+	)
+	if !resBoth.Unlocked || resBoth.Status != "unlocked" || resBoth.Region != "US/SG" {
+		t.Fatalf("both policy mismatch: %+v", resBoth)
+	}
+
+	// stackPolicy=both with only v6 unlocked -> partial + SG
+	resPartial := aggregateDualStackUnlock(
+		meta,
+		StackUnlockResult{Status: "blocked", Unlocked: false, Region: "CN"},
+		StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "SG"},
+		"dual", "both",
+	)
+	if resPartial.Unlocked || resPartial.Status != "partial" || resPartial.Region != "SG" {
+		t.Fatalf("partial policy mismatch: %+v", resPartial)
 	}
 }
 

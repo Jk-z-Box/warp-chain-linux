@@ -517,7 +517,7 @@ function unlockBadge(st: string) {
 function unlockStatusLabel(s: any) {
   const reg = s.region ? ` (${s.region})` : ''
   if (s.status === 'unlocked') return `已解锁${reg}`
-  if (s.status === 'partial') return '仅单栈解锁'
+  if (s.status === 'partial') return `仅单栈解锁${reg}`
   if (s.status === 'originals_only') return `仅自制剧${reg}`
   if (s.status === 'blocked') return `受限${reg}`
   if (s.status === 'unsupported') return '无记录'
