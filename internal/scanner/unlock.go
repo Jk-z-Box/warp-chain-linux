@@ -30,7 +30,7 @@ type StackUnlockResult struct {
 }
 
 type ServiceUnlockResult struct {
-	ID        string            `json:"id"`       // chatgpt | claude | gemini | netflix | youtube | disney
+	ID        string            `json:"id"`       // chatgpt | claude | gemini | netflix | youtube | disney | tiktok
 	Name      string            `json:"name"`     // Human-readable name
 	Category  string            `json:"category"` // ai | streaming
 	Status    string            `json:"status"`   // unlocked | partial | originals_only | blocked | error | unsupported | untested
@@ -71,13 +71,16 @@ var AllUnlockServices = []unlockServiceMeta{
 	{ID: "netflix", Name: "Netflix", Category: "streaming"},
 	{ID: "youtube", Name: "YouTube Premium", Category: "streaming"},
 	{ID: "disney", Name: "Disney+", Category: "streaming"},
+	{ID: "tiktok", Name: "TikTok", Category: "streaming"},
 }
 
 var (
-	reGeminiRegion     = regexp.MustCompile(`2,1,200,"([A-Z]{2,3})"`)
-	reYouTubeGL        = regexp.MustCompile(`"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"`)
-	reNetflixLocale    = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:-[a-z]{2})?/title/`)
-	reNetflixBareTitle = regexp.MustCompile(`netflix\.com/title/`)
+	reGeminiRegion           = regexp.MustCompile(`2,1,200,"([A-Z]{2,3})"`)
+	reYouTubeGL              = regexp.MustCompile(`"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"`)
+	reNetflixLocale          = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:-[a-z]{2})?/title/`)
+	reNetflixBareTitle       = regexp.MustCompile(`netflix\.com/title/`)
+	reTikTokAppContextRegion = regexp.MustCompile(`"webapp\.app-context":\{[^}]*"region":"([A-Za-z]{2})"`)
+	reTikTokRegion           = regexp.MustCompile(`"region":"([A-Za-z]{2})"`)
 
 	blockedTraceLocs = map[string]bool{
 		"CN": true, "HK": true, "MO": true, "RU": true, "BY": true,
@@ -86,6 +89,10 @@ var (
 	blockedYouTubeLocs = map[string]bool{
 		"CN": true, "RU": true, "BY": true, "KP": true, "IR": true,
 		"SY": true, "CU": true,
+	}
+	blockedTikTokLocs = map[string]bool{
+		"CN": true, "HK": true, "IN": true, "RU": true,
+		"KP": true, "IR": true, "SY": true, "CU": true,
 	}
 	blockedISO3Regions = map[string]string{
 		"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
@@ -374,6 +381,8 @@ func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer in
 		probeYouTube(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	case "disney":
 		probeDisney(pCtx, socksAddr, ipVer, timeout, cache, &res)
+	case "tiktok":
+		probeTikTok(pCtx, socksAddr, ipVer, timeout, cache, &res)
 	default:
 		res.Detail = "unknown service"
 	}
@@ -433,6 +442,10 @@ func effectiveFailedStackRegion(s StackUnlockResult) string {
 	return s.Region
 }
 
+func stackHasProbe(s StackUnlockResult) bool {
+	return s.Status != "" && s.Status != "untested" && s.Status != "unsupported"
+}
+
 func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, egressMode, stackPolicy string) ServiceUnlockResult {
 	out := ServiceUnlockResult{
 		ID:       meta.ID,
@@ -468,7 +481,10 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 
 	switch stackPolicy {
 	case "ipv6":
-		if v6.Status != "untested" && v6.Status != "" {
+		if v6.Status == "unsupported" && stackHasProbe(v4) {
+			out.Status = v4.Status
+			out.Region = v4.Region
+		} else if v6.Status != "untested" && v6.Status != "" {
 			out.Status = v6.Status
 			out.Region = v6.Region
 		} else {
@@ -477,7 +493,10 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 		}
 		return out
 	case "ipv4":
-		if v4.Status != "untested" && v4.Status != "" {
+		if v4.Status == "unsupported" && stackHasProbe(v6) {
+			out.Status = v6.Status
+			out.Region = v6.Region
+		} else if v4.Status != "untested" && v4.Status != "" {
 			out.Status = v4.Status
 			out.Region = v4.Region
 		} else {
@@ -492,14 +511,14 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 		out.Status = "unlocked"
 		out.Region = combineStackRegions(v4.Region, v6.Region)
 	case v4.Unlocked:
-		if stackPolicy == "both" {
+		if stackPolicy == "both" && v6.Status != "unsupported" && v6.Status != "untested" {
 			out.Status = "partial"
 		} else {
 			out.Status = "unlocked"
 		}
 		out.Region = v4.Region
 	case v6.Unlocked:
-		if stackPolicy == "both" {
+		if stackPolicy == "both" && v4.Status != "unsupported" && v4.Status != "untested" {
 			out.Status = "partial"
 		} else {
 			out.Status = "unlocked"
@@ -526,14 +545,20 @@ func aggregateDualStackUnlock(meta unlockServiceMeta, v4, v6 StackUnlockResult, 
 func evalDualStackPass(v4, v6 StackUnlockResult, stackPolicy string) bool {
 	switch stackPolicy {
 	case "ipv4":
+		if v4.Status == "unsupported" && stackHasProbe(v6) {
+			return v6.Unlocked
+		}
 		return v4.Unlocked
 	case "ipv6":
-		return v6.Unlocked
-	case "both":
-		if v6.Status == "untested" && v4.Status != "untested" {
+		if v6.Status == "unsupported" && stackHasProbe(v4) {
 			return v4.Unlocked
 		}
-		if v4.Status == "untested" && v6.Status != "untested" {
+		return v6.Unlocked
+	case "both":
+		if (v6.Status == "untested" || v6.Status == "unsupported") && stackHasProbe(v4) {
+			return v4.Unlocked
+		}
+		if (v4.Status == "untested" || v4.Status == "unsupported") && stackHasProbe(v6) {
 			return v6.Unlocked
 		}
 		return v4.Unlocked && v6.Unlocked
@@ -950,6 +975,65 @@ func probeDisney(ctx context.Context, socksAddr string, ipVer int, timeout time.
 		return
 	}
 	status, unlocked, region, detail := parseDisneyBAMGridResponse(resp.StatusCode, b)
+	res.Status = status
+	res.Unlocked = unlocked
+	res.Region = region
+	res.Detail = detail
+}
+
+func parseTikTokBody(statusCode int, body string) (status string, unlocked bool, region, detail string) {
+	if m := reTikTokAppContextRegion.FindStringSubmatch(body); len(m) == 2 {
+		region = strings.ToUpper(m[1])
+	} else if m := reTikTokRegion.FindStringSubmatch(body); len(m) == 2 {
+		region = strings.ToUpper(m[1])
+	}
+	lower := strings.ToLower(body)
+	if statusCode == 403 || statusCode == 451 {
+		return "blocked", false, region, fmt.Sprintf("HTTP %d blocked", statusCode)
+	}
+	if blockedTikTokLocs[region] ||
+		strings.Contains(lower, "tiktok isn't available") ||
+		strings.Contains(lower, "not available in your country") ||
+		strings.Contains(lower, "service is unavailable") {
+		if region != "" {
+			return "blocked", false, region, fmt.Sprintf("restricted region (%s)", region)
+		}
+		return "blocked", false, "", "restricted region"
+	}
+	if statusCode == 200 && region != "" {
+		return "unlocked", true, region, fmt.Sprintf("HTTP 200 (region=%s)", region)
+	}
+	if strings.Contains(lower, "slardarwaf") || strings.Contains(lower, "verify_") || strings.Contains(lower, "captcha") {
+		return "error", false, "", "WAF/captcha challenge"
+	}
+	if statusCode >= 400 {
+		return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
+	}
+	return "error", false, region, "region marker missing"
+}
+
+func probeTikTok(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.tiktok.com/explore", nil)
+	if err != nil {
+		res.Detail = err.Error()
+		return
+	}
+	req.Header.Set("User-Agent", unlockUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	resp, err := c.Do(req)
+	if err != nil {
+		markProbeNetworkError(res, err, ipVer)
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	_ = resp.Body.Close()
+	if err != nil {
+		res.Detail = err.Error()
+		return
+	}
+	status, unlocked, region, detail := parseTikTokBody(resp.StatusCode, string(b))
 	res.Status = status
 	res.Unlocked = unlocked
 	res.Region = region

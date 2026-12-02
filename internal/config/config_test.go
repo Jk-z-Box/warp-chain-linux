@@ -96,7 +96,7 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 		c.Warp.AutoRepairKernel = false
 		c.Scanner.UnlockMonitor.Enabled = false
 		c.Scanner.UnlockMonitor.StackPolicy = "both"
-		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney"}
+		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney", "tiktok"}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if reloaded.Scanner.UnlockMonitor.StackPolicy != "both" {
 		t.Fatalf("stack_policy mismatch: got %q, want both", reloaded.Scanner.UnlockMonitor.StackPolicy)
 	}
-	wantUnlock := []string{"claude", "youtube", "disney"}
+	wantUnlock := []string{"claude", "youtube", "disney", "tiktok"}
 	if !reflect.DeepEqual(reloaded.Scanner.UnlockMonitor.RequiredServices, wantUnlock) {
 		t.Fatalf("required_services mismatch: got %v, want %v", reloaded.Scanner.UnlockMonitor.RequiredServices, wantUnlock)
 	}

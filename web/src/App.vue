@@ -383,6 +383,7 @@ const unlockServiceList = [
   { id: 'netflix', name: 'Netflix', cat: '流媒体' },
   { id: 'youtube', name: 'YouTube Premium', cat: '流媒体' },
   { id: 'disney', name: 'Disney+', cat: '流媒体' },
+  { id: 'tiktok', name: 'TikTok', cat: '流媒体' },
 ]
 
 function isUnlockRequired(id: string): boolean {

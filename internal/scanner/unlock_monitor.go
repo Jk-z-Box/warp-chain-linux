@@ -15,13 +15,19 @@ func (m *Monitor) UnlockSnapshot() UnlockReport {
 	m.unlockMu.Lock()
 	defer m.unlockMu.Unlock()
 	cp := m.unlock
+	defaults := DefaultUntestedUnlockServices()
 	if len(cp.Services) > 0 {
-		svcs := make([]ServiceUnlockResult, len(cp.Services))
-		copy(svcs, cp.Services)
-		cp.Services = svcs
-	} else {
-		cp.Services = DefaultUntestedUnlockServices()
+		byID := make(map[string]ServiceUnlockResult, len(cp.Services))
+		for _, s := range cp.Services {
+			byID[s.ID] = s
+		}
+		for i, def := range defaults {
+			if existing, ok := byID[def.ID]; ok {
+				defaults[i] = existing
+			}
+		}
 	}
+	cp.Services = defaults
 	return cp
 }
 

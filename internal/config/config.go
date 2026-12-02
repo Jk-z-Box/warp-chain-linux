@@ -878,7 +878,7 @@ func (c *AppConfig) saveLocked() error {
 func normalizeUnlockServices(in []string) []string {
 	valid := map[string]bool{
 		"chatgpt": true, "claude": true, "gemini": true,
-		"netflix": true, "youtube": true, "disney": true,
+		"netflix": true, "youtube": true, "disney": true, "tiktok": true,
 	}
 	seen := make(map[string]bool, len(in))
 	out := make([]string, 0, len(in))

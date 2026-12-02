@@ -78,6 +78,30 @@ func TestUnlockParsers(t *testing.T) {
 	if dOK3 || dSt3 != "blocked" || dReg3 != "RU" {
 		t.Fatalf("expected Disney RU unsupported blocked, got %s %v %q", dSt3, dOK3, dReg3)
 	}
+
+	// TikTok
+	ttSG, ttSGOK, ttSGReg, _ := parseTikTokBody(200, `{"__DEFAULT_SCOPE__":{"webapp.app-context":{"language":"en","region":"SG","appId":1180}}}`)
+	if !ttSGOK || ttSG != "unlocked" || ttSGReg != "SG" {
+		t.Fatalf("expected TikTok SG unlocked, got %s %v %q", ttSG, ttSGOK, ttSGReg)
+	}
+	ttNL, ttNLOK, ttNLReg, _ := parseTikTokBody(200, `{"__DEFAULT_SCOPE__":{"webapp.app-context":{"language":"en","region":"NL","appId":1233}}}`)
+	if !ttNLOK || ttNL != "unlocked" || ttNLReg != "NL" {
+		t.Fatalf("expected TikTok NL unlocked, got %s %v %q", ttNL, ttNLOK, ttNLReg)
+	}
+	for _, blockedReg := range []string{"HK", "CN", "IN"} {
+		bSt, bOK, bReg, _ := parseTikTokBody(200, `{"webapp.app-context":{"region":"`+blockedReg+`"}}`)
+		if bOK || bSt != "blocked" || bReg != blockedReg {
+			t.Fatalf("expected TikTok %s blocked, got %s %v %q", blockedReg, bSt, bOK, bReg)
+		}
+	}
+	ttWAF, ttWAFOK, _, _ := parseTikTokBody(200, `<html><script id="slardar-config">{"slardarClient":"SlardarWAF"}</script></html>`)
+	if ttWAFOK || ttWAF != "error" {
+		t.Fatalf("expected TikTok SlardarWAF error, got %s %v", ttWAF, ttWAFOK)
+	}
+	tt403, tt403OK, _, _ := parseTikTokBody(403, `Forbidden`)
+	if tt403OK || tt403 != "blocked" {
+		t.Fatalf("expected TikTok 403 blocked, got %s %v", tt403, tt403OK)
+	}
 }
 
 func TestAggregateDualStackUnlock(t *testing.T) {
@@ -136,6 +160,30 @@ func TestAggregateDualStackUnlock(t *testing.T) {
 	)
 	if resPartial.Unlocked || resPartial.Status != "partial" || resPartial.Region != "SG" {
 		t.Fatalf("partial policy mismatch: %+v", resPartial)
+	}
+
+	// IPv4-only site (e.g. TikTok: v6=unsupported) passes under ipv6/both/either/ipv4 when v4 unlocked
+	ttMeta := unlockServiceMeta{ID: "tiktok", Name: "TikTok", Category: "streaming"}
+	for _, pol := range []string{"ipv6", "both", "either", "ipv4"} {
+		resTT := aggregateDualStackUnlock(
+			ttMeta,
+			StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "SG"},
+			StackUnlockResult{Status: "unsupported", Unlocked: false, Detail: "no IPv6 record"},
+			"dual", pol,
+		)
+		if !resTT.Unlocked || resTT.Status != "unlocked" || resTT.Region != "SG" {
+			t.Fatalf("ipv4-only site failed under policy=%s: %+v", pol, resTT)
+		}
+	}
+	// IPv4-only site blocked under ipv6 policy should report blocked + HK
+	resTTBlocked := aggregateDualStackUnlock(
+		ttMeta,
+		StackUnlockResult{Status: "blocked", Unlocked: false, Region: "HK"},
+		StackUnlockResult{Status: "unsupported", Unlocked: false, Detail: "no IPv6 record"},
+		"dual", "ipv6",
+	)
+	if resTTBlocked.Unlocked || resTTBlocked.Status != "blocked" || resTTBlocked.Region != "HK" {
+		t.Fatalf("ipv4-only blocked site mismatch under ipv6 policy: %+v", resTTBlocked)
 	}
 }
 
@@ -201,5 +249,24 @@ func TestEvaluateUnlockRequirement(t *testing.T) {
 		StackPolicy:      "ipv6",
 	}); ok {
 		t.Fatal("stack_policy=ipv6 should fail when v6 blocked")
+	}
+
+	// IPv4-only service (TikTok: v6 unsupported) in EvaluateUnlockRequirement
+	ttSvcs := []ServiceUnlockResult{
+		{
+			ID:       "tiktok",
+			Unlocked: true,
+			Status:   "unlocked",
+			IPv4:     StackUnlockResult{Status: "unlocked", Unlocked: true, Region: "SG"},
+			IPv6:     StackUnlockResult{Status: "unsupported", Unlocked: false, Detail: "no IPv6 record"},
+		},
+	}
+	for _, pol := range []string{"ipv6", "both", "either", "ipv4"} {
+		if ok, _ := EvaluateUnlockRequirement(ttSvcs, config.UnlockMonitorConfig{
+			RequiredServices: []string{"tiktok"},
+			StackPolicy:      pol,
+		}); !ok {
+			t.Fatalf("EvaluateUnlockRequirement should pass IPv4-only TikTok under policy=%s", pol)
+		}
 	}
 }
