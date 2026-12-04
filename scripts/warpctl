@@ -114,8 +114,10 @@ cmd_status() {
       "$(jq -r '.pool.healthy_pool_count // 0' "$STATE_FILE")" \
       "$(jq -r '.pool.pool_target_size // 10' "$STATE_FILE")" \
       "$(jq -r '.pool.cooldown_pool_count // 0' "$STATE_FILE")"
-    printf "  解锁监控   : 启用=%s | 必选=%s | 策略=%s | 达标=%s | [%s]\n" \
+    printf "  解锁监控   : 启用=%s | 实时=%s | 门控=%s | 必选=%s | 策略=%s | 达标=%s | [%s]\n" \
       "$(jq -r '.scanner.unlock_monitor.enabled // true' "$CONFIG_FILE")" \
+      "$(jq -r '.scanner.unlock_monitor.realtime_event // true' "$CONFIG_FILE")" \
+      "$(jq -r '.scanner.unlock_monitor.switch_gate // true' "$CONFIG_FILE")" \
       "$(jq -r '(.scanner.unlock_monitor.required_services // []) | join(",")' "$CONFIG_FILE")" \
       "$(jq -r '.scanner.unlock_monitor.stack_policy // "either"' "$CONFIG_FILE")" \
       "$(jq -r '.unlock.required_passed // false' "$STATE_FILE")" \

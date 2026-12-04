@@ -106,6 +106,8 @@ type BlacklistSpeedTestConfig struct {
 
 type UnlockMonitorConfig struct {
 	Enabled            bool     `json:"enabled"`
+	RealtimeEvent      bool     `json:"realtime_event"`
+	SwitchGate         bool     `json:"switch_gate"`
 	IntervalMin        int      `json:"interval_min"`
 	TimeoutSec         int      `json:"timeout_sec"`
 	AutoRefresh        bool     `json:"auto_refresh"`
@@ -249,7 +251,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 6,
+		SchemaVersion: 7,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -338,6 +340,8 @@ func defaultScannerConfig() ScannerConfig {
 		IPBlacklist: []string{},
 		UnlockMonitor: UnlockMonitorConfig{
 			Enabled:            true,
+			RealtimeEvent:      true,
+			SwitchGate:         true,
 			IntervalMin:        30,
 			TimeoutSec:         8,
 			AutoRefresh:        true,
@@ -546,12 +550,18 @@ func (c *AppConfig) EnsureDefaults() {
 		c.Warp.AutoRepairKernel = true
 		sc.SchemaVersion = 6
 	}
+	// Migrate v1.6.x -> v1.7.0 (SchemaVersion < 7): real-time event-driven unlock monitor & switch gate
+	if sc.SchemaVersion < 7 {
+		sc.UnlockMonitor.RealtimeEvent = true
+		sc.UnlockMonitor.SwitchGate = true
+		sc.SchemaVersion = 7
+	}
 	switch sc.UnlockMonitor.StackPolicy {
 	case "either", "both", "ipv4", "ipv6":
 	default:
 		sc.UnlockMonitor.StackPolicy = "either"
 	}
-	if sc.UnlockMonitor.IntervalMin < 5 {
+	if sc.UnlockMonitor.IntervalMin < 1 {
 		sc.UnlockMonitor.IntervalMin = 30
 	}
 	if sc.UnlockMonitor.TimeoutSec < 3 || sc.UnlockMonitor.TimeoutSec > 20 {
@@ -571,7 +581,7 @@ func (c *AppConfig) EnsureDefaults() {
 	if sc.UnlockMonitor.FailThreshold <= 0 {
 		sc.UnlockMonitor.FailThreshold = 2
 	}
-	if sc.UnlockMonitor.RefreshCooldownMin < 3 {
+	if sc.UnlockMonitor.RefreshCooldownMin < 1 {
 		sc.UnlockMonitor.RefreshCooldownMin = 15
 	}
 	if sc.UnlockMonitor.MaxRefreshAttempts < 1 {

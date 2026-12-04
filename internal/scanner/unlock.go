@@ -55,6 +55,9 @@ type UnlockReport struct {
 	LastRefreshAt     int64                 `json:"last_refresh_at"`
 	LastRefreshReason string                `json:"last_refresh_reason"`
 	LastRefreshResult string                `json:"last_refresh_result"`
+	LastTriggerReason string                `json:"last_trigger_reason"`
+	BackoffUntil      int64                 `json:"backoff_until"`
+	BackoffReason     string                `json:"backoff_reason"`
 	Services          []ServiceUnlockResult `json:"services"`
 }
 
@@ -1038,6 +1041,29 @@ func probeTikTok(ctx context.Context, socksAddr string, ipVer int, timeout time.
 	res.Unlocked = unlocked
 	res.Region = region
 	res.Detail = detail
+}
+
+// detectUnlockRateLimit inspects stack probe errors for target anti-abuse challenges
+// (e.g. Google sorry/captcha, TikTok SlardarWAF, HTTP 429) so the monitor can back off
+// and avoid burning a healthy exit IP with repeated checks.
+func detectUnlockRateLimit(services []ServiceUnlockResult) string {
+	for _, s := range services {
+		for _, st := range []StackUnlockResult{s.IPv4, s.IPv6} {
+			if st.Status != "error" {
+				continue
+			}
+			low := strings.ToLower(st.Detail)
+			switch {
+			case strings.Contains(low, "google.com/sorry") || strings.Contains(low, "consent/captcha"):
+				return "Google 验证码/频控限流"
+			case strings.Contains(low, "waf/captcha") || strings.Contains(low, "slardarwaf"):
+				return "TikTok WAF 频控限流"
+			case strings.Contains(low, "429") || strings.Contains(low, "too many requests"):
+				return "目标站 429 频控限流"
+			}
+		}
+	}
+	return ""
 }
 
 // EvaluateUnlockRequirement evaluates checked service results against UnlockMonitorConfig.

@@ -2,8 +2,11 @@ package scanner
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
 func TestUnlockParsers(t *testing.T) {
@@ -268,5 +271,110 @@ func TestEvaluateUnlockRequirement(t *testing.T) {
 		}); !ok {
 			t.Fatalf("EvaluateUnlockRequirement should pass IPv4-only TikTok under policy=%s", pol)
 		}
+	}
+}
+
+func TestDetectUnlockRateLimit(t *testing.T) {
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{ID: "gemini", IPv6: StackUnlockResult{Status: "error", Detail: `Get "https://www.google.com/sorry/index?continue=..."`}},
+	}); r == "" {
+		t.Fatal("expected google sorry rate limit detection")
+	}
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{ID: "youtube", IPv4: StackUnlockResult{Status: "error", Detail: "consent/captcha page"}},
+	}); r == "" {
+		t.Fatal("expected consent/captcha rate limit detection")
+	}
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{ID: "tiktok", IPv4: StackUnlockResult{Status: "error", Detail: "WAF/captcha challenge"}},
+	}); r == "" {
+		t.Fatal("expected tiktok waf rate limit detection")
+	}
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{ID: "netflix", IPv4: StackUnlockResult{Status: "error", Detail: "HTTP 429 too many requests"}},
+	}); r == "" {
+		t.Fatal("expected 429 rate limit detection")
+	}
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{ID: "gemini", IPv4: StackUnlockResult{Status: "blocked", Detail: "restricted region CHN"}, IPv6: StackUnlockResult{Status: "unlocked", Detail: "HTTP 200 (SG)"}},
+	}); r != "" {
+		t.Fatalf("normal blocked/unlocked should not trigger rate limit, got %q", r)
+	}
+}
+
+func TestSlotUnlockGateAndBackoff(t *testing.T) {
+	ep := store.Endpoint{IP: "2606:4700:103::1", Port: 8443, Transport: "h2"}
+	slot := usque.SlotInfo{Index: 2, Tag: "warp-slot-2", Port: 10802, Endpoint: &ep}
+	snap := config.ConfigData{}
+	snap.Scanner.UnlockMonitor = config.UnlockMonitorConfig{
+		Enabled:          true,
+		SwitchGate:       true,
+		RequiredServices: []string{"chatgpt", "netflix"},
+	}
+
+	m := &Monitor{
+		unlock: UnlockReport{
+			CheckedAt:      time.Now().Unix(),
+			RequiredPassed: true,
+		},
+		slotUnlockCache:      make(map[string]slotUnlockCacheEntry),
+		slotPrecheckInflight: make(map[string]bool),
+	}
+
+	// Cached passed slot -> allow switch
+	m.recordSlotUnlockCache(&ep, true, nil)
+	if !m.CheckSlotUnlockGate(slot, snap) {
+		t.Fatal("expected cached passed slot to pass CheckSlotUnlockGate")
+	}
+
+	// Cached failed slot -> veto merit switch while current primary is passing
+	m.recordSlotUnlockCache(&ep, false, []string{"netflix"})
+	if m.CheckSlotUnlockGate(slot, snap) {
+		t.Fatal("expected cached failed slot to be blocked by CheckSlotUnlockGate")
+	}
+
+	// If current primary is failing unlock, gate must allow switching even if slot failed cache
+	m.unlockMu.Lock()
+	m.unlock.RequiredPassed = false
+	m.unlockMu.Unlock()
+	if !m.CheckSlotUnlockGate(slot, snap) {
+		t.Fatal("expected CheckSlotUnlockGate to allow switching away from failing primary")
+	}
+	m.unlockMu.Lock()
+	m.unlock.RequiredPassed = true
+	m.unlockMu.Unlock()
+
+	// SwitchGate disabled -> always allow
+	snapNoGate := snap
+	snapNoGate.Scanner.UnlockMonitor.SwitchGate = false
+	if !m.CheckSlotUnlockGate(slot, snapNoGate) {
+		t.Fatal("expected SwitchGate=false to allow switch")
+	}
+
+	// Backoff active on same exit scope, clears when exit IP changes
+	m.mu.Lock()
+	m.exitIPv4 = "104.28.1.1"
+	m.exitIPv6 = "2a09:bac1::1"
+	m.mu.Unlock()
+	scope := m.currentUnlockScopeKey()
+	m.unlockTriggerMu.Lock()
+	m.unlockBackoffScopeKey = scope
+	m.unlockBackoffUntil = time.Now().Add(3 * time.Minute)
+	m.unlockBackoffStreak = 1
+	m.unlockTriggerMu.Unlock()
+	m.unlockMu.Lock()
+	m.unlock.BackoffReason = "Google 验证码/频控限流"
+	m.unlockMu.Unlock()
+
+	if active, _, reason := m.IsUnlockBackoffActive(); !active || reason == "" {
+		t.Fatalf("expected active backoff on same scope, got active=%v reason=%q", active, reason)
+	}
+
+	// Simulate exit IP change -> backoff auto-clears
+	m.mu.Lock()
+	m.exitIPv6 = "2a09:bac1::2"
+	m.mu.Unlock()
+	if active, _, _ := m.IsUnlockBackoffActive(); active {
+		t.Fatal("expected backoff to clear when exit IP changes")
 	}
 }

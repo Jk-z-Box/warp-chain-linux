@@ -72,8 +72,8 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 6 {
-		t.Fatalf("expected migrated schema_version=6, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 7 {
+		t.Fatalf("expected migrated schema_version=7, got %d", cfg.Scanner.SchemaVersion)
 	}
 	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
 		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
@@ -86,8 +86,8 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Paths.WGHostAccount != "/etc/warp-chain/wg-host-account.json" {
 		t.Fatalf("wg_host_account default mismatch: %q", cfg.Paths.WGHostAccount)
 	}
-	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 || cfg.Scanner.UnlockMonitor.StackPolicy != "either" {
-		t.Fatalf("v1.4/v1.5 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
+	if !cfg.Scanner.UnlockMonitor.Enabled || !cfg.Scanner.UnlockMonitor.RealtimeEvent || !cfg.Scanner.UnlockMonitor.SwitchGate || !cfg.Scanner.UnlockMonitor.AutoRefresh || len(cfg.Scanner.UnlockMonitor.RequiredServices) != 2 || cfg.Scanner.UnlockMonitor.StackPolicy != "either" {
+		t.Fatalf("v1.4/v1.5/v1.7 unlock_monitor defaults not set: %+v", cfg.Scanner.UnlockMonitor)
 	}
 
 	// Ensure user can toggle UnlockMonitor/HostEgress/AutoRepairKernel and pick custom services/stack_policy without being overwritten.
@@ -95,6 +95,10 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 		c.Warp.HostEgressEnabled = true
 		c.Warp.AutoRepairKernel = false
 		c.Scanner.UnlockMonitor.Enabled = false
+		c.Scanner.UnlockMonitor.RealtimeEvent = false
+		c.Scanner.UnlockMonitor.SwitchGate = false
+		c.Scanner.UnlockMonitor.IntervalMin = 1
+		c.Scanner.UnlockMonitor.RefreshCooldownMin = 1
 		c.Scanner.UnlockMonitor.StackPolicy = "both"
 		c.Scanner.UnlockMonitor.RequiredServices = []string{"claude", "youtube", "invalid_id", "disney", "tiktok"}
 		return nil
@@ -113,6 +117,12 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	}
 	if reloaded.Scanner.UnlockMonitor.Enabled {
 		t.Fatal("unlock_monitor.enabled=false was overwritten on reload")
+	}
+	if reloaded.Scanner.UnlockMonitor.RealtimeEvent || reloaded.Scanner.UnlockMonitor.SwitchGate {
+		t.Fatalf("unlock_monitor realtime_event/switch_gate=false was overwritten: %+v", reloaded.Scanner.UnlockMonitor)
+	}
+	if reloaded.Scanner.UnlockMonitor.IntervalMin != 1 || reloaded.Scanner.UnlockMonitor.RefreshCooldownMin != 1 {
+		t.Fatalf("unlock_monitor 1-min interval/cooldown not persisted: %+v", reloaded.Scanner.UnlockMonitor)
 	}
 	if reloaded.Scanner.UnlockMonitor.StackPolicy != "both" {
 		t.Fatalf("stack_policy mismatch: got %q, want both", reloaded.Scanner.UnlockMonitor.StackPolicy)

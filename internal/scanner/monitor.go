@@ -97,6 +97,7 @@ type Monitor struct {
 	exitCountry  string
 	colo         string
 	cancel       context.CancelFunc
+	runCtx       context.Context
 
 	postSpeedRunning    bool
 	postSpeedDone       int
@@ -118,8 +119,26 @@ type Monitor struct {
 	lastKernelWGKey      string
 	lastKernelEgressMode string
 
+	unlockTriggerMu       sync.Mutex
+	unlockDebounceTimer   *time.Timer
+	unlockPendingReason   string
+	unlockBackoffUntil    time.Time
+	unlockBackoffStreak   int
+	unlockBackoffScopeKey string
+	unlockLastVerifiedKey string
+	unlockLastVerifiedAt  time.Time
+	slotUnlockCache       map[string]slotUnlockCacheEntry
+	slotPrecheckInflight  map[string]bool
+
 	evMu   sync.Mutex
 	evSubs map[chan map[string]any]struct{}
+}
+
+type slotUnlockCacheEntry struct {
+	passed    bool
+	checkedAt time.Time
+	failedIDs []string
+	epLabel   string
 }
 
 func (m *Monitor) stackFlags() (bool, bool) {
@@ -176,7 +195,9 @@ func NewMonitor(cfg *config.AppConfig, st *store.Store, uq *usque.Manager, sb *s
 			RequiredPassed: true,
 			Services:       DefaultUntestedUnlockServices(),
 		},
-		evSubs: make(map[chan map[string]any]struct{}),
+		slotUnlockCache:      make(map[string]slotUnlockCacheEntry),
+		slotPrecheckInflight: make(map[string]bool),
+		evSubs:               make(map[chan map[string]any]struct{}),
 	}
 }
 
@@ -267,6 +288,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
 	m.cancel = cancel
+	m.runCtx = runCtx
 	m.mu.Unlock()
 
 	go m.loop(runCtx)
@@ -281,6 +303,13 @@ func (m *Monitor) Stop() {
 		m.cancel()
 	}
 	m.mu.Unlock()
+
+	m.unlockTriggerMu.Lock()
+	if m.unlockDebounceTimer != nil {
+		m.unlockDebounceTimer.Stop()
+		m.unlockDebounceTimer = nil
+	}
+	m.unlockTriggerMu.Unlock()
 }
 
 func (m *Monitor) loop(ctx context.Context) {
@@ -367,16 +396,23 @@ func (m *Monitor) loop(ctx context.Context) {
 			um := snap.Scanner.UnlockMonitor
 			if hasAcc && um.Enabled && len(um.RequiredServices) > 0 && now.Sub(m.startedAt) >= 25*time.Second {
 				umInt := time.Duration(um.IntervalMin) * time.Minute
-				if umInt < 5*time.Minute {
+				if umInt < time.Minute {
 					umInt = 30 * time.Minute
 				}
-				if m.lastUnlockAt.IsZero() || now.Sub(m.lastUnlockAt) >= umInt {
+				m.mu.Lock()
+				dueUnlock := m.lastUnlockAt.IsZero() || now.Sub(m.lastUnlockAt) >= umInt
+				if dueUnlock {
 					m.lastUnlockAt = now
-					go func() {
-						uCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-						defer cancel()
-						m.RunUnlockCheck(uCtx, false, true)
-					}()
+				}
+				m.mu.Unlock()
+				if dueUnlock {
+					if backedOff, _, _ := m.IsUnlockBackoffActive(); !backedOff {
+						go func() {
+							uCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+							defer cancel()
+							m.RunUnlockCheckWithReason(uCtx, false, true, "定时巡检")
+						}()
+					}
 				}
 			}
 
@@ -584,6 +620,9 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 			m.mu.Unlock()
 			m.PersistState()
 		}
+		if reason != "Unlock monitor endpoint rotation" {
+			m.ScheduleRealtimeUnlockCheck("主用节点切换")
+		}
 	}(fmt.Sprintf("127.0.0.1:%d", info.Port))
 
 	if ep.SpeedMbps == 0 {
@@ -632,6 +671,7 @@ func (m *Monitor) refreshDualStackExit(ctx context.Context) {
 	}
 	v4, v6 := ProbeDualStackExitThroughSocks(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port))
 	m.mu.Lock()
+	prevV4, prevV6 := m.exitIPv4, m.exitIPv6
 	if v4 != "" {
 		m.exitIPv4 = v4
 	}
@@ -640,6 +680,28 @@ func (m *Monitor) refreshDualStackExit(ctx context.Context) {
 	}
 	m.lastExitProbeAt = time.Now()
 	m.mu.Unlock()
+
+	v4Changed := prevV4 != "" && v4 != "" && v4 != prevV4
+	v6Changed := prevV6 != "" && v6 != "" && v6 != prevV6
+	if v4Changed || v6Changed {
+		m.clearUnlockBackoffIfScopeChanged()
+		oldV4, newV4 := prevV4, v4
+		if oldV4 == "" {
+			oldV4 = "-"
+		}
+		if newV4 == "" {
+			newV4 = oldV4
+		}
+		oldV6, newV6 := prevV6, v6
+		if oldV6 == "" {
+			oldV6 = "-"
+		}
+		if newV6 == "" {
+			newV6 = oldV6
+		}
+		m.bus.Infof("unlock", "检测到 WARP 出口 IP 变更 (v4: %s->%s, v6: %s->%s)，触发实时解锁校验", oldV4, newV4, oldV6, newV6)
+		m.ScheduleRealtimeUnlockCheck("出口 IP 变更")
+	}
 }
 
 func (m *Monitor) syncDBSlotStatuses() {
@@ -796,8 +858,9 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 			})
 			best := ranked[0]
 			curPrimary := m.usque.PrimaryInfo()
-			shouldSwitch := curPrimary == nil || curPrimary.Endpoint == nil || !m.allowsEndpoint(*curPrimary.Endpoint, snap)
-			if !shouldSwitch && curPrimary.Index != best.slot.Index {
+			primaryMustReplace := curPrimary == nil || curPrimary.Endpoint == nil || !m.allowsEndpoint(*curPrimary.Endpoint, snap)
+			shouldSwitch := primaryMustReplace
+			if !primaryMustReplace {
 				curEP := *curPrimary.Endpoint
 				if fresh, err := m.store.GetEndpoint(curEP.ID); err == nil {
 					curEP = *fresh
@@ -805,7 +868,17 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 				m.mu.Lock()
 				lastSw := m.lastSwitchAt
 				m.mu.Unlock()
-				shouldSwitch = ShouldMeritSwitch(curEP, best.ep, snap.Scanner, lastSw, time.Now())
+				now := time.Now()
+				for _, cand := range ranked {
+					if cand.slot.Index == curPrimary.Index {
+						break
+					}
+					if ShouldMeritSwitch(curEP, cand.ep, snap.Scanner, lastSw, now) && m.CheckSlotUnlockGate(cand.slot, snap) {
+						best = cand
+						shouldSwitch = true
+						break
+					}
+				}
 			}
 			if shouldSwitch {
 				oldLabel := ""
@@ -825,6 +898,8 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 					if snap.Warp.HostEgressEnabled {
 						_ = m.SyncHostEgress(ctx)
 					}
+					m.clearUnlockBackoffIfScopeChanged()
+					m.ScheduleRealtimeUnlockCheck("主用槽位切换")
 				}
 			}
 		}
@@ -936,7 +1011,11 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 				if r.colo != "" {
 					m.colo = r.colo
 				}
-				needExitProbe := m.exitIPv4 == "" || m.exitIPv6 == "" || now.Sub(m.lastExitProbeAt) >= 30*time.Second
+				exitProbeInt := 30 * time.Second
+				if snap.Scanner.UnlockMonitor.Enabled && snap.Scanner.UnlockMonitor.RealtimeEvent {
+					exitProbeInt = 15 * time.Second
+				}
+				needExitProbe := m.exitIPv4 == "" || m.exitIPv6 == "" || now.Sub(m.lastExitProbeAt) >= exitProbeInt
 				m.mu.Unlock()
 				if needExitProbe {
 					m.refreshDualStackExit(ctx)
@@ -961,6 +1040,7 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 		best := healthy[0]
 		primaryUnhealthy := primaryOut == nil || primaryOut.evicted || !primaryOut.ok || !m.allowsEndpoint(*primaryOut.ep, snap)
 		switched := false
+		switchReason := ""
 		if primaryUnhealthy {
 			if best.slot.Role != "primary" {
 				oldLabel := ""
@@ -978,28 +1058,36 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 					m.bus.Infof("scanner", "Instant failover primary -> %s [slot=%s, RTT=%.1fms]", newLabel, best.slot.Tag, best.ep.TunRTTMs)
 					m.refreshDualStackExit(ctx)
 					switched = true
+					switchReason = "故障切换新槽位"
 				}
 			}
 			if primaryOut != nil && primaryOut.evicted {
 				m.usque.StopSlot(primaryOut.slot.Index)
 			}
-		} else if primaryOut != nil && primaryOut.ep != nil && best.slot.Index != primaryOut.slot.Index {
+		} else if primaryOut != nil && primaryOut.ep != nil {
 			m.mu.Lock()
 			lastSw := m.lastSwitchAt
 			m.mu.Unlock()
-			if ShouldMeritSwitch(*primaryOut.ep, *best.ep, snap.Scanner, lastSw, now) {
-				oldLabel := fmt.Sprintf("%s:%d (%s)", primaryOut.ep.IP, primaryOut.ep.Port, primaryOut.ep.Transport)
-				if _, err := m.usque.SwitchPrimarySlot(ctx, best.slot.Index, m.switchSingboxSlot); err == nil {
-					newLabel := fmt.Sprintf("%s:%d (%s)", best.ep.IP, best.ep.Port, best.ep.Transport)
-					reason := fmt.Sprintf("Latency switch (%.1fms vs %.1fms)", best.ep.TunRTTMs, primaryOut.ep.TunRTTMs)
-					_ = m.store.RecordSwitchEvent(oldLabel, newLabel, reason)
-					m.emitEvent(map[string]any{"type": "switch_event", "from": oldLabel, "to": newLabel, "reason": reason})
-					m.mu.Lock()
-					m.lastSwitchAt = now
-					m.mu.Unlock()
-					m.bus.Infof("scanner", "Merit switched primary -> %s [slot=%s, %.1fms -> %.1fms]", newLabel, best.slot.Tag, primaryOut.ep.TunRTTMs, best.ep.TunRTTMs)
-					m.refreshDualStackExit(ctx)
-					switched = true
+			for _, cand := range healthy {
+				if cand.slot.Index == primaryOut.slot.Index {
+					break
+				}
+				if ShouldMeritSwitch(*primaryOut.ep, *cand.ep, snap.Scanner, lastSw, now) && m.CheckSlotUnlockGate(cand.slot, snap) {
+					oldLabel := fmt.Sprintf("%s:%d (%s)", primaryOut.ep.IP, primaryOut.ep.Port, primaryOut.ep.Transport)
+					if _, err := m.usque.SwitchPrimarySlot(ctx, cand.slot.Index, m.switchSingboxSlot); err == nil {
+						newLabel := fmt.Sprintf("%s:%d (%s)", cand.ep.IP, cand.ep.Port, cand.ep.Transport)
+						reason := fmt.Sprintf("Latency switch (%.1fms vs %.1fms)", cand.ep.TunRTTMs, primaryOut.ep.TunRTTMs)
+						_ = m.store.RecordSwitchEvent(oldLabel, newLabel, reason)
+						m.emitEvent(map[string]any{"type": "switch_event", "from": oldLabel, "to": newLabel, "reason": reason})
+						m.mu.Lock()
+						m.lastSwitchAt = now
+						m.mu.Unlock()
+						m.bus.Infof("scanner", "Merit switched primary -> %s [slot=%s, %.1fms -> %.1fms]", newLabel, cand.slot.Tag, primaryOut.ep.TunRTTMs, cand.ep.TunRTTMs)
+						m.refreshDualStackExit(ctx)
+						switched = true
+						switchReason = "延迟优选切换"
+					}
+					break
 				}
 			}
 		}
@@ -1008,6 +1096,8 @@ func (m *Monitor) runLatencyMonitorCycle(ctx context.Context) {
 			if snap.Warp.HostEgressEnabled {
 				_ = m.SyncHostEgress(ctx)
 			}
+			m.clearUnlockBackoffIfScopeChanged()
+			m.ScheduleRealtimeUnlockCheck(switchReason)
 		}
 	} else if primaryOut != nil && primaryOut.evicted {
 		m.failoverFromPrimary(ctx, *primaryOut.ep)

@@ -1133,7 +1133,7 @@ function egressLabel(mode: string) {
             <strong>流媒体 / AI 服务解锁监控（IPv4 + IPv6 双栈独立探测）</strong>
             <label v-if="sysConfig?.scanner?.unlock_monitor" class="badge" :class="sysConfig.scanner.unlock_monitor.enabled ? 'badge-green' : 'badge-muted'" style="cursor:pointer;">
               <input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" @change="toggleUnlockEnabled" />
-              {{ sysConfig.scanner.unlock_monitor.enabled ? '已启用定时监控' : '定时监控已关闭' }}
+              {{ sysConfig.scanner.unlock_monitor.enabled ? (sysConfig.scanner.unlock_monitor.realtime_event ? '实时监控已启用' : '已启用定时监控') : '解锁监控已关闭' }}
             </label>
             <select
               v-if="sysConfig?.scanner?.unlock_monitor"
@@ -1149,6 +1149,13 @@ function egressLabel(mode: string) {
             </select>
             <span v-if="status?.runtime?.unlock?.checked_at" class="badge" :class="status.runtime.unlock.required_passed ? 'badge-green' : 'badge-amber'">
               {{ status.runtime.unlock.required_passed ? '必选服务已达标' : `未达标 (连续 ${status.runtime.unlock.fail_streak} 次)` }}
+            </span>
+            <span
+              v-if="status?.runtime?.unlock?.backoff_until && status.runtime.unlock.backoff_until * 1000 > Date.now()"
+              class="badge badge-amber"
+              :title="status.runtime.unlock.backoff_reason || '目标站限流保护中'"
+            >
+              防风控退避中 (至 {{ formatTime(status.runtime.unlock.backoff_until) }})
             </span>
           </div>
           <div class="flex gap-2 wrap">
@@ -1203,6 +1210,7 @@ function egressLabel(mode: string) {
           </span>
           <span v-if="status?.runtime?.unlock?.last_refresh_result || status?.runtime?.unlock?.checked_at">
             上次检测: {{ status?.runtime?.unlock?.checked_at ? formatTime(status.runtime.unlock.checked_at) : '-' }}
+            <template v-if="status?.runtime?.unlock?.last_trigger_reason"> [{{ status.runtime.unlock.last_trigger_reason }}]</template>
             <template v-if="status?.runtime?.unlock?.last_refresh_result"> · {{ status.runtime.unlock.last_refresh_result }}</template>
           </span>
         </div>
@@ -1618,6 +1626,8 @@ function egressLabel(mode: string) {
           </div>
           <div class="flex gap-3 wrap" style="margin-bottom:10px;">
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" /> 启用解锁检测监控总开关</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.realtime_event" /> 事件驱动实时监测（切节点 / 出口 IP 变化立即复测）</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.switch_gate" /> 切主前解锁门控（延迟优选不切向未解锁槽位）</label>
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_refresh" /> 解锁失效自动重新获取 WARP 出口</label>
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_reregister" /> 节点轮换均失效时自动重注册免费 WARP 账号</label>
           </div>
@@ -1645,7 +1655,7 @@ function egressLabel(mode: string) {
                 <option value="ipv6">仅要求 IPv6 达标</option>
               </select>
             </div>
-            <div class="form-row"><label>定时检测间隔 (分钟, ≥5)</label><input class="input" type="number" min="5" v-model.number="sysConfig.scanner.unlock_monitor.interval_min" /></div>
+            <div class="form-row"><label>定时检测间隔 (分钟, ≥1)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.interval_min" /></div>
             <div class="form-row"><label>触发重新获取条件</label>
               <select class="input" v-model="sysConfig.scanner.unlock_monitor.trigger_mode">
                 <option value="any">任一必选服务失效即触发</option>
@@ -1653,7 +1663,7 @@ function egressLabel(mode: string) {
               </select>
             </div>
             <div class="form-row"><label>连续失效阈值 (次)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.fail_threshold" /></div>
-            <div class="form-row"><label>自动重获取冷却 (分钟)</label><input class="input" type="number" min="3" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
+            <div class="form-row"><label>自动重获取冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
             <div class="form-row"><label>单轮轮换试探上限 (1~6)</label><input class="input" type="number" min="1" max="6" v-model.number="sysConfig.scanner.unlock_monitor.max_refresh_attempts" /></div>
             <div class="form-row"><label>单服务 HTTP 超时 (秒)</label><input class="input" type="number" min="3" max="20" v-model.number="sysConfig.scanner.unlock_monitor.timeout_sec" /></div>
           </div>

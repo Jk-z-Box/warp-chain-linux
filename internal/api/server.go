@@ -528,7 +528,11 @@ func (s *Server) handleUnlockCheck(w http.ResponseWriter, r *http.Request) {
 	if req.CheckAll != nil {
 		checkAll = *req.CheckAll
 	}
-	rep := s.monitor.RunUnlockCheck(r.Context(), checkAll, req.AutoRefresh)
+	reason := "手动全量检测"
+	if !checkAll {
+		reason = "手动必选检测"
+	}
+	rep := s.monitor.RunUnlockCheckWithReason(r.Context(), checkAll, req.AutoRefresh, reason)
 	writeJSON(w, 200, rep)
 }
 

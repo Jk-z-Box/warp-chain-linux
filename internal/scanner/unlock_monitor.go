@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
@@ -52,10 +53,278 @@ func mergeUnlockResults(prev, checked []ServiceUnlockResult, onlyTargeted bool) 
 	return out
 }
 
+func buildUnlockScopeKey(epLabel, exitV4, exitV6 string) string {
+	return epLabel + "|" + exitV4 + "|" + exitV6
+}
+
+func (m *Monitor) currentUnlockScopeKey() string {
+	epLabel := ""
+	if m.usque != nil {
+		if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
+			epLabel = fmt.Sprintf("%s:%d (%s)", p.Endpoint.IP, p.Endpoint.Port, p.Endpoint.Transport)
+		}
+	}
+	m.mu.Lock()
+	v4 := m.exitIPv4
+	if v4 == "" {
+		v4 = m.exitIP
+	}
+	v6 := m.exitIPv6
+	m.mu.Unlock()
+	return buildUnlockScopeKey(epLabel, v4, v6)
+}
+
+func (m *Monitor) clearUnlockBackoff() {
+	m.unlockTriggerMu.Lock()
+	m.unlockBackoffStreak = 0
+	m.unlockBackoffUntil = time.Time{}
+	m.unlockBackoffScopeKey = ""
+	m.unlockTriggerMu.Unlock()
+
+	m.unlockMu.Lock()
+	m.unlock.BackoffUntil = 0
+	m.unlock.BackoffReason = ""
+	m.unlockMu.Unlock()
+}
+
+func (m *Monitor) clearUnlockBackoffIfScopeChanged() {
+	scopeKey := m.currentUnlockScopeKey()
+	m.unlockTriggerMu.Lock()
+	changed := m.unlockBackoffScopeKey != "" && m.unlockBackoffScopeKey != scopeKey
+	if changed {
+		m.unlockBackoffStreak = 0
+		m.unlockBackoffUntil = time.Time{}
+		m.unlockBackoffScopeKey = ""
+	}
+	m.unlockTriggerMu.Unlock()
+	if changed {
+		m.unlockMu.Lock()
+		m.unlock.BackoffUntil = 0
+		m.unlock.BackoffReason = ""
+		m.unlockMu.Unlock()
+	}
+}
+
+func (m *Monitor) IsUnlockBackoffActive() (bool, time.Time, string) {
+	scopeKey := m.currentUnlockScopeKey()
+	now := time.Now()
+	m.unlockTriggerMu.Lock()
+	if !m.unlockBackoffUntil.IsZero() && now.Before(m.unlockBackoffUntil) && m.unlockBackoffScopeKey == scopeKey {
+		until := m.unlockBackoffUntil
+		m.unlockTriggerMu.Unlock()
+		m.unlockMu.Lock()
+		reason := m.unlock.BackoffReason
+		m.unlockMu.Unlock()
+		return true, until, reason
+	}
+	changed := m.unlockBackoffScopeKey != "" && m.unlockBackoffScopeKey != scopeKey
+	if changed || (!m.unlockBackoffUntil.IsZero() && !now.Before(m.unlockBackoffUntil)) {
+		if changed {
+			m.unlockBackoffStreak = 0
+		}
+		m.unlockBackoffUntil = time.Time{}
+		m.unlockBackoffScopeKey = ""
+	}
+	m.unlockTriggerMu.Unlock()
+
+	if changed {
+		m.unlockMu.Lock()
+		m.unlock.BackoffUntil = 0
+		m.unlock.BackoffReason = ""
+		m.unlockMu.Unlock()
+	}
+	return false, time.Time{}, ""
+}
+
+func (m *Monitor) recordUnlockVerified(scopeKey string) {
+	m.unlockTriggerMu.Lock()
+	m.unlockLastVerifiedKey = scopeKey
+	m.unlockLastVerifiedAt = time.Now()
+	m.unlockTriggerMu.Unlock()
+}
+
+func (m *Monitor) recordSlotUnlockCache(ep *store.Endpoint, passed bool, failedIDs []string) {
+	if ep == nil {
+		return
+	}
+	key := endpointKey(*ep)
+	epLabel := fmt.Sprintf("%s:%d (%s)", ep.IP, ep.Port, ep.Transport)
+	failedCopy := append([]string(nil), failedIDs...)
+	m.unlockTriggerMu.Lock()
+	if m.slotUnlockCache == nil {
+		m.slotUnlockCache = make(map[string]slotUnlockCacheEntry)
+	}
+	m.slotUnlockCache[key] = slotUnlockCacheEntry{
+		passed:    passed,
+		checkedAt: time.Now(),
+		failedIDs: failedCopy,
+		epLabel:   epLabel,
+	}
+	m.unlockTriggerMu.Unlock()
+}
+
+// ScheduleRealtimeUnlockCheck schedules a debounced (4s) unlock check in response to
+// active node/slot switches or exit IP changes, skipping duplicate verification on the same IP.
+func (m *Monitor) ScheduleRealtimeUnlockCheck(reason string) {
+	if m.cfg == nil || m.usque == nil {
+		return
+	}
+	snap := m.cfg.Snapshot()
+	um := snap.Scanner.UnlockMonitor
+	if !um.Enabled || !um.RealtimeEvent || len(um.RequiredServices) == 0 || !m.usque.HasAnyAccount() {
+		return
+	}
+	if !m.startedAt.IsZero() && time.Since(m.startedAt) < 15*time.Second {
+		return
+	}
+	scopeKey := m.currentUnlockScopeKey()
+	now := time.Now()
+
+	m.unlockTriggerMu.Lock()
+	if scopeKey != "" && scopeKey == m.unlockLastVerifiedKey && now.Sub(m.unlockLastVerifiedAt) < 15*time.Second {
+		m.unlockTriggerMu.Unlock()
+		return
+	}
+	m.unlockPendingReason = reason
+	if m.unlockDebounceTimer != nil {
+		m.unlockDebounceTimer.Stop()
+	}
+	m.unlockDebounceTimer = time.AfterFunc(4*time.Second, func() {
+		curScope := m.currentUnlockScopeKey()
+		m.unlockTriggerMu.Lock()
+		firedReason := m.unlockPendingReason
+		m.unlockPendingReason = ""
+		m.unlockDebounceTimer = nil
+		recentSameScope := curScope != "" && curScope == m.unlockLastVerifiedKey && time.Since(m.unlockLastVerifiedAt) < 15*time.Second
+		m.unlockTriggerMu.Unlock()
+		if recentSameScope {
+			return
+		}
+		if backedOff, _, bReason := m.IsUnlockBackoffActive(); backedOff {
+			if m.bus != nil {
+				m.bus.Warnf("unlock", "实时解锁检测已退避跳过 (%s): %s", bReason, firedReason)
+			}
+			return
+		}
+		m.mu.Lock()
+		parentCtx := m.runCtx
+		m.mu.Unlock()
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		if parentCtx.Err() != nil {
+			return
+		}
+		uCtx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
+		defer cancel()
+		m.RunUnlockCheckWithReason(uCtx, false, true, "实时事件: "+firedReason)
+	})
+	m.unlockTriggerMu.Unlock()
+}
+
+// CheckSlotUnlockGate guards merit-based primary switches when switch_gate is enabled.
+// Unhealthy failovers never call this gate; failing primaries always allow switching away.
+// On cache miss, it triggers a deduplicated async precheck and returns false for this tick.
+func (m *Monitor) CheckSlotUnlockGate(slot usque.SlotInfo, snap config.ConfigData) bool {
+	um := snap.Scanner.UnlockMonitor
+	if !um.Enabled || !um.SwitchGate || len(um.RequiredServices) == 0 || slot.Endpoint == nil {
+		return true
+	}
+	m.unlockMu.Lock()
+	curChecked := m.unlock.CheckedAt
+	curPassed := m.unlock.RequiredPassed
+	m.unlockMu.Unlock()
+	if curChecked == 0 || !curPassed {
+		return true
+	}
+
+	epKey := endpointKey(*slot.Endpoint)
+	now := time.Now()
+	m.unlockTriggerMu.Lock()
+	ent, ok := m.slotUnlockCache[epKey]
+	if ok {
+		ttl := 5 * time.Minute
+		if ent.passed {
+			ttl = 10 * time.Minute
+		}
+		if now.Sub(ent.checkedAt) < ttl {
+			passed := ent.passed
+			m.unlockTriggerMu.Unlock()
+			return passed
+		}
+	}
+	inFlight := m.slotPrecheckInflight[epKey]
+	m.unlockTriggerMu.Unlock()
+
+	if !inFlight {
+		m.precheckSlotUnlockAsync(slot, snap)
+	}
+	return false
+}
+
+func (m *Monitor) precheckSlotUnlockAsync(slot usque.SlotInfo, snap config.ConfigData) {
+	if slot.Endpoint == nil {
+		return
+	}
+	if backedOff, _, _ := m.IsUnlockBackoffActive(); backedOff {
+		return
+	}
+	ep := *slot.Endpoint
+	epKey := endpointKey(ep)
+	m.unlockTriggerMu.Lock()
+	if m.slotPrecheckInflight == nil {
+		m.slotPrecheckInflight = make(map[string]bool)
+	}
+	if m.slotPrecheckInflight[epKey] {
+		m.unlockTriggerMu.Unlock()
+		return
+	}
+	m.slotPrecheckInflight[epKey] = true
+	m.unlockTriggerMu.Unlock()
+
+	go func() {
+		defer func() {
+			m.unlockTriggerMu.Lock()
+			delete(m.slotPrecheckInflight, epKey)
+			m.unlockTriggerMu.Unlock()
+		}()
+		umCfg := snap.Scanner.UnlockMonitor
+		timeout := time.Duration(umCfg.TimeoutSec) * time.Second
+		if timeout <= 0 || timeout > 6*time.Second {
+			timeout = 6 * time.Second
+		}
+		m.mu.Lock()
+		parentCtx := m.runCtx
+		m.mu.Unlock()
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		pCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+		defer cancel()
+
+		socksAddr := fmt.Sprintf("127.0.0.1:%d", slot.Port)
+		res := CheckUnlockServices(pCtx, socksAddr, umCfg.RequiredServices, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
+		passed, failedIDs := EvaluateUnlockRequirement(res, umCfg)
+		m.recordSlotUnlockCache(&ep, passed, failedIDs)
+		if !passed && m.bus != nil {
+			m.bus.Infof("unlock", "切主门控预检: 备用槽位 %s (%s:%d) 未通过必选解锁 [%s]，暂不切换",
+				slot.Tag, ep.IP, ep.Port, strings.Join(failedIDs, ","))
+		}
+	}()
+}
+
 // RunUnlockCheck probes streaming & AI unlock services through the active primary WARP slot.
 // When checkAll is false, only RequiredServices are probed to minimize traffic/latency.
 // When allowAutoRefresh is true and consecutive failures reach FailThreshold, it triggers RefreshWARPExitForUnlock.
 func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh bool) UnlockReport {
+	reason := "定时巡检"
+	if checkAll && !allowAutoRefresh {
+		reason = "手动全量检测"
+	}
+	return m.RunUnlockCheckWithReason(ctx, checkAll, allowAutoRefresh, reason)
+}
+
+func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowAutoRefresh bool, triggerReason string) UnlockReport {
 	m.unlockOpMu.Lock()
 	defer m.unlockOpMu.Unlock()
 
@@ -92,11 +361,42 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	if exitV4 == "" {
 		exitV4 = m.exitIP
 	}
+	m.lastUnlockAt = time.Now()
 	m.mu.Unlock()
 
 	epLabel := ""
 	if primary.Endpoint != nil {
 		epLabel = fmt.Sprintf("%s:%d (%s)", primary.Endpoint.IP, primary.Endpoint.Port, primary.Endpoint.Transport)
+	}
+	scopeKey := buildUnlockScopeKey(epLabel, exitV4, exitV6)
+	m.recordSlotUnlockCache(primary.Endpoint, passed, failedIDs)
+	m.recordUnlockVerified(scopeKey)
+
+	rateLimitReason := detectUnlockRateLimit(merged)
+	var backoffUntilUnix int64
+	if rateLimitReason != "" {
+		m.unlockTriggerMu.Lock()
+		if m.unlockBackoffScopeKey != scopeKey {
+			m.unlockBackoffStreak = 0
+		}
+		m.unlockBackoffStreak++
+		streak := m.unlockBackoffStreak
+		dur := 3 * time.Minute
+		if streak == 2 {
+			dur = 6 * time.Minute
+		} else if streak >= 3 {
+			dur = 10 * time.Minute
+		}
+		until := time.Now().Add(dur)
+		m.unlockBackoffUntil = until
+		m.unlockBackoffScopeKey = scopeKey
+		m.unlockTriggerMu.Unlock()
+		backoffUntilUnix = until.Unix()
+		if m.bus != nil {
+			m.bus.Warnf("unlock", "检测到目标站频控 (%s)，当前出口自动退避 %s 以保护 IP", rateLimitReason, dur)
+		}
+	} else {
+		m.clearUnlockBackoff()
 	}
 
 	m.unlockMu.Lock()
@@ -108,6 +408,11 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	m.unlock.StackPolicy = umCfg.StackPolicy
 	m.unlock.Services = merged
 	m.unlock.RequiredPassed = passed
+	if triggerReason != "" {
+		m.unlock.LastTriggerReason = triggerReason
+	}
+	m.unlock.BackoffUntil = backoffUntilUnix
+	m.unlock.BackoffReason = rateLimitReason
 	if passed {
 		m.unlock.FailStreak = 0
 	} else {
@@ -122,10 +427,10 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	m.PersistState()
 
 	if !passed {
-		m.bus.Warnf("unlock", "Unlock check failed (required=%v, failed=%v, streak=%d/%d) on %s",
-			umCfg.RequiredServices, failedIDs, streak, umCfg.FailThreshold, epLabel)
+		m.bus.Warnf("unlock", "Unlock check failed (trigger=%s, required=%v, failed=%v, streak=%d/%d) on %s",
+			triggerReason, umCfg.RequiredServices, failedIDs, streak, umCfg.FailThreshold, epLabel)
 	} else {
-		m.bus.Infof("unlock", "Unlock check passed (required=%v) on %s", umCfg.RequiredServices, epLabel)
+		m.bus.Infof("unlock", "Unlock check passed (trigger=%s, required=%v) on %s", triggerReason, umCfg.RequiredServices, epLabel)
 	}
 
 	cooldown := time.Duration(umCfg.RefreshCooldownMin) * time.Minute
@@ -195,9 +500,19 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 			if ok {
 				m.unlock.RequiredPassed = true
 				m.unlock.FailStreak = 0
+				m.unlock.LastTriggerReason = "自动换出口校验"
 			}
 		}
 		m.unlockMu.Unlock()
+
+		if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil && len(passedServices) > 0 {
+			_, fIDs := EvaluateUnlockRequirement(passedServices, umCfg)
+			m.recordSlotUnlockCache(p.Endpoint, ok, fIDs)
+		}
+		if ok {
+			m.clearUnlockBackoff()
+			m.recordUnlockVerified(buildUnlockScopeKey(epLabel, v4, v6))
+		}
 
 		m.emitEvent(map[string]any{"type": "unlock_update", "unlock": m.UnlockSnapshot()})
 		m.PersistState()
@@ -226,7 +541,9 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		if len(reqIDs) == 0 {
 			continue
 		}
-		if ok, _ := EvaluateUnlockRequirement(res, umCfg); ok {
+		okSlot, slotFailed := EvaluateUnlockRequirement(res, umCfg)
+		m.recordSlotUnlockCache(sl.Endpoint, okSlot, slotFailed)
+		if okSlot {
 			oldLabel := ""
 			if curPrimary != nil && curPrimary.Endpoint != nil {
 				oldLabel = fmt.Sprintf("%s:%d (%s)", curPrimary.Endpoint.IP, curPrimary.Endpoint.Port, curPrimary.Endpoint.Transport)
