@@ -19,7 +19,10 @@ import (
 
 const unlockUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-var errNoStackRecord = errors.New("no DNS record for requested IP version")
+var (
+	errNoStackRecord = errors.New("no DNS record for requested IP version")
+	errGoogleSorry   = errors.New("google.com/sorry/index captcha challenge")
+)
 
 type StackUnlockResult struct {
 	Status    string `json:"status"` // unlocked | originals_only | blocked | error | unsupported | untested
@@ -283,6 +286,18 @@ func newStackUnlockHTTPClient(socksAddr string, ipVer int, timeout time.Duration
 		}
 	}
 	return client
+}
+
+func attachGoogleSorryGuard(c *http.Client) {
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if strings.Contains(strings.ToLower(req.URL.String()), "google.com/sorry") {
+			return errGoogleSorry
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 }
 
 func fetchTraceLoc(ctx context.Context, client *http.Client, traceURL string) string {
@@ -653,6 +668,7 @@ func probeClaude(ctx context.Context, socksAddr string, ipVer int, timeout time.
 
 func probeGemini(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
 	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
+	attachGoogleSorryGuard(c)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/", nil)
 	if err != nil {
 		res.Detail = err.Error()
@@ -835,6 +851,7 @@ func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool
 
 func probeYouTube(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
 	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
+	attachGoogleSorryGuard(c)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/premium", nil)
 	if err != nil {
 		res.Detail = err.Error()
@@ -1043,23 +1060,53 @@ func probeTikTok(ctx context.Context, socksAddr string, ipVer int, timeout time.
 	res.Detail = detail
 }
 
-// detectUnlockRateLimit inspects stack probe errors for target anti-abuse challenges
-// (e.g. Google sorry/captcha, TikTok SlardarWAF, HTTP 429) so the monitor can back off
-// and avoid burning a healthy exit IP with repeated checks.
-func detectUnlockRateLimit(services []ServiceUnlockResult) string {
+func rateLimitReasonForStack(st StackUnlockResult) string {
+	if st.Status != "error" {
+		return ""
+	}
+	low := strings.ToLower(st.Detail)
+	switch {
+	case strings.Contains(low, "google.com/sorry") || strings.Contains(low, "consent/captcha"):
+		return "Google 验证码/频控限流"
+	case strings.Contains(low, "waf/captcha") || strings.Contains(low, "slardarwaf"):
+		return "TikTok WAF 频控限流"
+	case strings.Contains(low, "429") || strings.Contains(low, "too many requests"):
+		return "目标站 429 频控限流"
+	default:
+		return ""
+	}
+}
+
+// detectUnlockRateLimit inspects stack probe errors along the active stack_policy
+// for target anti-abuse challenges (e.g. Google sorry/captcha, TikTok SlardarWAF, HTTP 429)
+// so ignored stacks (like shared WARP IPv4 under ipv6 policy) never trigger false backoff.
+func detectUnlockRateLimit(services []ServiceUnlockResult, stackPolicy string) string {
 	for _, s := range services {
-		for _, st := range []StackUnlockResult{s.IPv4, s.IPv6} {
-			if st.Status != "error" {
+		var stacks []StackUnlockResult
+		switch stackPolicy {
+		case "ipv6":
+			if s.IPv6.Status == "unsupported" && stackHasProbe(s.IPv4) {
+				stacks = []StackUnlockResult{s.IPv4}
+			} else {
+				stacks = []StackUnlockResult{s.IPv6}
+			}
+		case "ipv4":
+			if s.IPv4.Status == "unsupported" && stackHasProbe(s.IPv6) {
+				stacks = []StackUnlockResult{s.IPv6}
+			} else {
+				stacks = []StackUnlockResult{s.IPv4}
+			}
+		case "both":
+			stacks = []StackUnlockResult{s.IPv4, s.IPv6}
+		default: // "either"
+			if s.Unlocked {
 				continue
 			}
-			low := strings.ToLower(st.Detail)
-			switch {
-			case strings.Contains(low, "google.com/sorry") || strings.Contains(low, "consent/captcha"):
-				return "Google 验证码/频控限流"
-			case strings.Contains(low, "waf/captcha") || strings.Contains(low, "slardarwaf"):
-				return "TikTok WAF 频控限流"
-			case strings.Contains(low, "429") || strings.Contains(low, "too many requests"):
-				return "目标站 429 频控限流"
+			stacks = []StackUnlockResult{s.IPv4, s.IPv6}
+		}
+		for _, st := range stacks {
+			if reason := rateLimitReasonForStack(st); reason != "" {
+				return reason
 			}
 		}
 	}

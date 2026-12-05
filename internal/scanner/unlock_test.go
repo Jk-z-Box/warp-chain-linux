@@ -275,29 +275,67 @@ func TestEvaluateUnlockRequirement(t *testing.T) {
 }
 
 func TestDetectUnlockRateLimit(t *testing.T) {
+	// Under ipv6 policy, v4 sorry/index must NOT trigger backoff when v6 is unlocked
 	if r := detectUnlockRateLimit([]ServiceUnlockResult{
-		{ID: "gemini", IPv6: StackUnlockResult{Status: "error", Detail: `Get "https://www.google.com/sorry/index?continue=..."`}},
-	}); r == "" {
-		t.Fatal("expected google sorry rate limit detection")
+		{
+			ID:       "gemini",
+			Unlocked: true,
+			IPv4:     StackUnlockResult{Status: "error", Detail: `Get "https://www.google.com/sorry/index?continue=..."`},
+			IPv6:     StackUnlockResult{Status: "unlocked", Unlocked: true, Detail: "HTTP 200 (SG)"},
+		},
+	}, "ipv6"); r != "" {
+		t.Fatalf("ipv6 policy should ignore v4 sorry error when v6 succeeded, got %q", r)
 	}
+
+	// Under ipv6 policy, v6 sorry/index MUST trigger backoff
 	if r := detectUnlockRateLimit([]ServiceUnlockResult{
-		{ID: "youtube", IPv4: StackUnlockResult{Status: "error", Detail: "consent/captcha page"}},
-	}); r == "" {
-		t.Fatal("expected consent/captcha rate limit detection")
+		{
+			ID:   "gemini",
+			IPv4: StackUnlockResult{Status: "blocked", Detail: "restricted region CHN"},
+			IPv6: StackUnlockResult{Status: "error", Detail: `Get "https://www.google.com/sorry/index?continue=..."`},
+		},
+	}, "ipv6"); r == "" {
+		t.Fatal("expected google sorry rate limit detection on active ipv6 stack")
 	}
+
+	// Under ipv6 policy, IPv4-only service (TikTok: v6 unsupported) checks v4 WAF
 	if r := detectUnlockRateLimit([]ServiceUnlockResult{
-		{ID: "tiktok", IPv4: StackUnlockResult{Status: "error", Detail: "WAF/captcha challenge"}},
-	}); r == "" {
-		t.Fatal("expected tiktok waf rate limit detection")
+		{
+			ID:   "tiktok",
+			IPv4: StackUnlockResult{Status: "error", Detail: "WAF/captcha challenge"},
+			IPv6: StackUnlockResult{Status: "unsupported", Detail: "no IPv6 record"},
+		},
+	}, "ipv6"); r == "" {
+		t.Fatal("expected tiktok waf rate limit detection on ipv4-only service under ipv6 policy")
 	}
+
+	// Under either policy, if overall Unlocked is true, ignored stack error does not trigger backoff
 	if r := detectUnlockRateLimit([]ServiceUnlockResult{
-		{ID: "netflix", IPv4: StackUnlockResult{Status: "error", Detail: "HTTP 429 too many requests"}},
-	}); r == "" {
-		t.Fatal("expected 429 rate limit detection")
+		{
+			ID:       "youtube",
+			Unlocked: true,
+			IPv4:     StackUnlockResult{Status: "error", Detail: "consent/captcha page"},
+			IPv6:     StackUnlockResult{Status: "unlocked", Unlocked: true, Detail: "HTTP 200 (GL=SG)"},
+		},
+	}, "either"); r != "" {
+		t.Fatalf("either policy should ignore error on unused stack when unlocked, got %q", r)
 	}
+
+	// Under both policy, any stack hitting 429 triggers backoff
+	if r := detectUnlockRateLimit([]ServiceUnlockResult{
+		{
+			ID:       "netflix",
+			Unlocked: false,
+			IPv4:     StackUnlockResult{Status: "error", Detail: "HTTP 429 too many requests"},
+			IPv6:     StackUnlockResult{Status: "unlocked", Unlocked: true, Detail: "Full library"},
+		},
+	}, "both"); r == "" {
+		t.Fatal("expected 429 rate limit detection under both policy")
+	}
+
 	if r := detectUnlockRateLimit([]ServiceUnlockResult{
 		{ID: "gemini", IPv4: StackUnlockResult{Status: "blocked", Detail: "restricted region CHN"}, IPv6: StackUnlockResult{Status: "unlocked", Detail: "HTTP 200 (SG)"}},
-	}); r != "" {
+	}, "both"); r != "" {
 		t.Fatalf("normal blocked/unlocked should not trigger rate limit, got %q", r)
 	}
 }

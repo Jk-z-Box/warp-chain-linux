@@ -372,7 +372,7 @@ func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowA
 	m.recordSlotUnlockCache(primary.Endpoint, passed, failedIDs)
 	m.recordUnlockVerified(scopeKey)
 
-	rateLimitReason := detectUnlockRateLimit(merged)
+	rateLimitReason := detectUnlockRateLimit(merged, umCfg.StackPolicy)
 	var backoffUntilUnix int64
 	if rateLimitReason != "" {
 		m.unlockTriggerMu.Lock()
