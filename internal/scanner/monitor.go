@@ -619,29 +619,15 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 	}
 	m.PersistState()
 
-	go func(socks string) {
+	go func() {
 		pCtx, pCancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer pCancel()
-		v4, v6 := ProbeDualStackExitThroughSocks(pCtx, socks)
-		if v4 != "" || v6 != "" {
-			m.mu.Lock()
-			if v4 != "" {
-				m.exitIPv4 = v4
-				if m.exitIP == "" {
-					m.exitIP = v4
-				}
-			}
-			if v6 != "" {
-				m.exitIPv6 = v6
-			}
-			m.lastExitProbeAt = time.Now()
-			m.mu.Unlock()
-			m.PersistState()
-		}
+		m.refreshDualStackExit(pCtx)
+		m.PersistState()
 		if reason != "Unlock monitor endpoint rotation" {
 			m.ScheduleRealtimeUnlockCheck("主用节点切换")
 		}
-	}(fmt.Sprintf("127.0.0.1:%d", info.Port))
+	}()
 
 	if ep.SpeedMbps == 0 {
 		go func(target store.Endpoint) {
@@ -920,11 +906,7 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 					m.bus.Infof("scanner", "Live pool switched primary -> %s [slot=%s, RTT=%.1fms]", newLabel, best.slot.Tag, best.ep.TunRTTMs)
 					m.refreshDualStackExit(ctx)
 					if snap.Warp.HostEgressEnabled {
-						if primaryMustReplace {
-							_ = m.ForceSyncHostEgress(ctx, "主用节点替换")
-						} else {
-							_ = m.SyncHostEgress(ctx)
-						}
+						_ = m.SyncHostEgress(ctx)
 					}
 					m.clearUnlockBackoffIfScopeChanged()
 					m.ScheduleRealtimeUnlockCheck("主用槽位切换")
