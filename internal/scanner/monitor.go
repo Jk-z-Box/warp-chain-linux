@@ -68,6 +68,7 @@ type RuntimeState struct {
 	HostEgressActive   bool                  `json:"host_egress_active"`
 	HostEgressEngine   string                `json:"host_egress_engine"` // off | kernel_wg | userspace_tun
 	HostEgressEndpoint string                `json:"host_egress_endpoint"`
+	HostEgressMTU      int                   `json:"host_egress_mtu"`
 	KernelWG           sysnet.KernelWGStatus `json:"kernel_wg"`
 	Unlock             UnlockReport          `json:"unlock"`
 }
@@ -117,6 +118,8 @@ type Monitor struct {
 	kernelRepairTried     bool
 	hostEgressEndpoint    string
 	hostEgressEP          *store.Endpoint
+	hostEgressMTU         int
+	hostEgressMTUMu       sync.Mutex
 	hostEgressFailCount   int
 	hostEgressSlowCount   int
 	lastHostEgressProbeAt time.Time
@@ -1912,6 +1915,7 @@ func (m *Monitor) State() RuntimeState {
 	exitCountry := m.exitCountry
 	colo := m.colo
 	heEndpoint := m.hostEgressEndpoint
+	heMTU := m.hostEgressMTU
 	m.mu.Unlock()
 
 	slots := m.usque.Slots()
@@ -1936,6 +1940,11 @@ func (m *Monitor) State() RuntimeState {
 	_, _, _, poolStats := m.PoolSnapshot()
 
 	engine := sysnet.HostEgressEngine()
+	if engine == "kernel_wg" {
+		if curMTU := sysnet.KernelWGCurrentMTU(); curMTU > 0 {
+			heMTU = curMTU
+		}
+	}
 	return RuntimeState{
 		UpdatedAt:          time.Now().Unix(),
 		Version:            m.version,
@@ -1956,6 +1965,7 @@ func (m *Monitor) State() RuntimeState {
 		HostEgressActive:   engine != "off",
 		HostEgressEngine:   engine,
 		HostEgressEndpoint: heEndpoint,
+		HostEgressMTU:      heMTU,
 		KernelWG:           sysnet.InspectKernelWG(),
 		Unlock:             m.UnlockSnapshot(),
 	}
@@ -2056,6 +2066,7 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 		m.mu.Lock()
 		m.hostEgressEndpoint = ""
 		m.hostEgressEP = nil
+		m.hostEgressMTU = 0
 		m.hostEgressFailCount = 0
 		m.hostEgressSlowCount = 0
 		m.lastKernelWGKey = ""
@@ -2113,18 +2124,22 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 				if wgEP := m.pickBestWGEndpointExcluding(snap, excludeKey); wgEP != nil {
 					epLabel := fmt.Sprintf("%s:%d (wg)", wgEP.IP, wgEP.Port)
 					var kErr error
+					var appliedMTU int
 					if sameBase {
 						if prevEndpoint != epLabel {
 							kErr = sysnet.UpdateKernelWGEndpoint(acc.PeerPublicKey, wgEP.IP, wgEP.Port, snap.Warp.EgressIPMode)
 						}
 					} else {
 						mtu := snap.Warp.WGMTU
-						if mtu <= 0 {
-							mtu = snap.Warp.MTU
+						if mtu < 1280 {
+							mtu = 1280
+						} else if mtu > 1440 {
+							mtu = 1440
 						}
-						if mtu <= 0 {
+						if snap.Warp.HostEgressAutoMTU {
 							mtu = 1280
 						}
+						appliedMTU = mtu
 						kErr = sysnet.ApplyKernelWGHostEgress(ctx, sysnet.KernelWGConfig{
 							PrivateKey:    acc.PrivateKey,
 							PeerPublicKey: acc.PeerPublicKey,
@@ -2143,14 +2158,23 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 						m.lastKernelEgressMode = snap.Warp.EgressIPMode
 						m.hostEgressEndpoint = epLabel
 						m.hostEgressEP = &cpEP
+						if !sameBase {
+							m.hostEgressMTU = appliedMTU
+						}
 						m.hostEgressFailCount = 0
 						m.hostEgressSlowCount = 0
 						m.mu.Unlock()
 						if !sameBase {
-							m.bus.Infof("core", "VPS 宿主机默认出口已启用内核 WireGuard 极速通道 (warp0 -> %s, egress=%s, Tailscale/LAN 已旁路)",
-								epLabel, snap.Warp.EgressIPMode)
+							m.bus.Infof("core", "VPS 宿主机默认出口已启用内核 WireGuard 极速通道 (warp0 -> %s, mtu=%d, egress=%s, Tailscale/LAN 已旁路)",
+								epLabel, appliedMTU, snap.Warp.EgressIPMode)
+							if snap.Warp.HostEgressAutoMTU {
+								m.optimizeWarp0MTUAsync(cpEP, epLabel, snap.Warp.EgressIPMode, true, snap.Warp.WGMTU)
+							}
 						} else if prevEndpoint != epLabel {
 							m.bus.Infof("core", "warp0 端点原子重握手切换 %s -> %s (原因: %s)", prevEndpoint, epLabel, reason)
+							if snap.Warp.HostEgressAutoMTU && (curEP == nil || curEP.IPVersion != wgEP.IPVersion || reason == "warp0 健康探活自愈") {
+								m.optimizeWarp0MTUAsync(cpEP, epLabel, snap.Warp.EgressIPMode, true, snap.Warp.WGMTU)
+							}
 						}
 						return nil
 					}
@@ -2166,6 +2190,7 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 	m.lastKernelWGKey = ""
 	m.lastKernelEgressMode = ""
 	m.hostEgressEP = nil
+	m.hostEgressMTU = 0
 	m.hostEgressFailCount = 0
 	m.hostEgressSlowCount = 0
 	m.mu.Unlock()
@@ -2277,8 +2302,22 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 			}
 			m.ScheduleRealtimeUnlockCheck("warp0 出口 IP 变更")
 		}
-	} else if !needFailover && m.bus != nil {
-		m.bus.Warnf("core", "warp0 健康自检异常 (%d/3, handshake_age=%s, ok=%v)", curFails, age.Round(time.Second), ok)
+	} else if !needFailover {
+		if curFails == 2 {
+			if curMTU := sysnet.KernelWGCurrentMTU(); curMTU > 1280 {
+				if sysnet.SetKernelWGMTU(1280) == nil {
+					m.mu.Lock()
+					m.hostEgressMTU = 1280
+					m.mu.Unlock()
+					if m.bus != nil {
+						m.bus.Warnf("core", "检测到 warp0 连续异常 (%d/3)，自动将 MTU 从 %d 回退至安全值 1280", curFails, curMTU)
+					}
+					m.PersistState()
+				}
+			}
+		} else if m.bus != nil {
+			m.bus.Warnf("core", "warp0 健康自检异常 (%d/3, handshake_age=%s, ok=%v)", curFails, age.Round(time.Second), ok)
+		}
 	} else if curSlows > 0 && !needFailover && m.bus != nil {
 		m.bus.Warnf("core", "warp0 延迟偏高 (%d/3, rtt=%.0fms, pool_best=%.0fms)", curSlows, rttMs, bestPoolRTT)
 	}
@@ -2297,6 +2336,84 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 		m.clearUnlockBackoffIfScopeChanged()
 		m.ScheduleRealtimeUnlockCheck("warp0 健康自愈切换")
 	}
+}
+
+func (m *Monitor) optimizeWarp0MTUAsync(ep store.Endpoint, epLabel, egressMode string, autoMTU bool, manualMTU int) {
+	go func() {
+		m.hostEgressMTUMu.Lock()
+		defer m.hostEgressMTUMu.Unlock()
+
+		if sysnet.HostEgressEngine() != "kernel_wg" {
+			return
+		}
+		m.mu.Lock()
+		stillSame := m.hostEgressEndpoint == epLabel
+		m.mu.Unlock()
+		if !stillSame {
+			return
+		}
+
+		if !autoMTU {
+			mtu := manualMTU
+			if mtu < 1280 {
+				mtu = 1280
+			} else if mtu > 1440 {
+				mtu = 1440
+			}
+			if err := sysnet.SetKernelWGMTU(mtu); err == nil {
+				m.mu.Lock()
+				if m.hostEgressEndpoint == epLabel {
+					m.hostEgressMTU = mtu
+				}
+				m.mu.Unlock()
+				if m.bus != nil {
+					m.bus.Infof("core", "已应用手动 warp0 MTU=%d (端点=%s, 已启用 TCP MSS 钳位)", mtu, epLabel)
+				}
+				m.PersistState()
+			}
+			return
+		}
+
+		pCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		chosen, outerMTU, outerDev, err := sysnet.ProbeAndApplyOptimalWarp0MTU(pCtx, ep.IP, egressMode)
+		if err != nil || chosen <= 0 {
+			return
+		}
+		m.mu.Lock()
+		stillSame = m.hostEgressEndpoint == epLabel
+		if stillSame {
+			m.hostEgressMTU = chosen
+		}
+		m.mu.Unlock()
+		if !stillSame {
+			return
+		}
+		if m.bus != nil {
+			devLabel := outerDev
+			if devLabel == "" {
+				devLabel = "默认网卡"
+			}
+			m.bus.Infof("core", "warp0 自动 MTU 探测完成: MTU=%d (外层 %s MTU=%d, 端点=%s, 已启用 TCP MSS 钳位)", chosen, devLabel, outerMTU, epLabel)
+		}
+		m.PersistState()
+	}()
+}
+
+// OnHostEgressMTUConfigUpdated reapplies or re-probes warp0 MTU after config changes.
+func (m *Monitor) OnHostEgressMTUConfigUpdated(ctx context.Context) {
+	snap := m.cfg.Snapshot()
+	if !snap.Warp.HostEgressEnabled || sysnet.HostEgressEngine() != "kernel_wg" {
+		return
+	}
+	m.mu.Lock()
+	ep := m.hostEgressEP
+	epLabel := m.hostEgressEndpoint
+	m.mu.Unlock()
+	if ep == nil || epLabel == "" {
+		return
+	}
+	m.optimizeWarp0MTUAsync(*ep, epLabel, snap.Warp.EgressIPMode, snap.Warp.HostEgressAutoMTU, snap.Warp.WGMTU)
 }
 
 func (m *Monitor) PersistState() {

@@ -175,6 +175,14 @@ func cleanupHostEgressUnlocked() error {
 		}
 		_ = exec.Command(bin, "-w", "-t", "nat", "-F", "WARP_CHAIN_NAT").Run()
 		_ = exec.Command(bin, "-w", "-t", "nat", "-X", "WARP_CHAIN_NAT").Run()
+
+		for i := 0; i < 8; i++ {
+			if err := exec.Command(bin, "-w", "-t", "mangle", "-D", "POSTROUTING", "-j", "WARP_CHAIN_MSS").Run(); err != nil {
+				break
+			}
+		}
+		_ = exec.Command(bin, "-w", "-t", "mangle", "-F", "WARP_CHAIN_MSS").Run()
+		_ = exec.Command(bin, "-w", "-t", "mangle", "-X", "WARP_CHAIN_MSS").Run()
 	}
 
 	_ = DeleteKernelWGInterface()
@@ -237,6 +245,11 @@ func applyPolicyRoutingUnlocked(egressMode string) error {
 		if _, err := runNetTool(tool, "-w", "-t", "nat", "-N", "WARP_CHAIN_NAT"); err == nil {
 			_ = exec.Command(findNetTool(tool), "-w", "-t", "nat", "-A", "WARP_CHAIN_NAT", "-m", "mark", "--mark", markHex, "!", "-o", "lo", "-j", "MASQUERADE").Run()
 			_ = exec.Command(findNetTool(tool), "-w", "-t", "nat", "-I", "POSTROUTING", "1", "-j", "WARP_CHAIN_NAT").Run()
+		}
+
+		if _, err := runNetTool(tool, "-w", "-t", "mangle", "-N", "WARP_CHAIN_MSS"); err == nil {
+			_ = exec.Command(findNetTool(tool), "-w", "-t", "mangle", "-A", "WARP_CHAIN_MSS", "-o", HostEgressIface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
+			_ = exec.Command(findNetTool(tool), "-w", "-t", "mangle", "-I", "POSTROUTING", "1", "-j", "WARP_CHAIN_MSS").Run()
 		}
 	}
 

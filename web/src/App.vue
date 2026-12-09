@@ -1104,7 +1104,7 @@ function egressLabel(mode: string) {
             v6: {{ status?.runtime?.exit_ipv6 || (sysConfig?.warp?.egress_ip_mode==='ipv4' ? '已禁用(仅v4)' : '探测中...') }}
           </div>
           <div v-if="status?.runtime?.host_egress_active && status?.runtime?.host_egress_endpoint" class="mono break-all" style="font-size:11px;color:#4ade80;margin-bottom:6px;">
-            warp0 节点: {{ status.runtime.host_egress_endpoint }}
+            warp0 节点: {{ status.runtime.host_egress_endpoint }}<template v-if="status?.runtime?.host_egress_mtu"> · MTU {{ status.runtime.host_egress_mtu }}</template>
           </div>
           <div class="flex between wrap gap-2" style="padding-top:6px;border-top:1px solid var(--border);">
             <span
@@ -1263,6 +1263,7 @@ function egressLabel(mode: string) {
           <div class="flex gap-2 wrap" style="align-items:center;">
             <span class="badge badge-purple">宿主机全局出口 (warp0)</span>
             <span class="mono break-all" style="font-weight:600;">{{ status?.runtime?.host_egress_endpoint || '同步中...' }}</span>
+            <span v-if="status?.runtime?.host_egress_mtu" class="badge badge-muted">MTU {{ status.runtime.host_egress_mtu }}{{ sysConfig?.warp?.host_egress_auto_mtu ? ' (自动)' : '' }}</span>
           </div>
           <span class="muted">
             {{ isHostEgressSameAsPrimary ? '当前与代理池主槽位一致 · 常规槽位轮换时 warp0 保持粘性不中断' : '与代理池主槽位已解耦 · 保持粘性防断流（点击「切为主用」或「同步到 warp0」可手动对齐）' }}
@@ -1572,8 +1573,8 @@ function egressLabel(mode: string) {
                 <input class="input mono" v-model="sysConfig.warp.default_sni" />
               </div>
               <div class="form-row">
-                <label>WireGuard MTU</label>
-                <input class="input" type="number" v-model.number="sysConfig.warp.wg_mtu" />
+                <label>WireGuard MTU (手动/槽位默认, 1280~1440)</label>
+                <input class="input" type="number" min="1280" max="1440" v-model.number="sysConfig.warp.wg_mtu" />
               </div>
               <div class="form-row">
                 <label>WG Reserved 字节 (可选)</label>
@@ -1591,6 +1592,10 @@ function egressLabel(mode: string) {
               <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
                 <input type="checkbox" v-model="sysConfig.warp.auto_repair_kernel" />
                 当系统内核缺少 WireGuard 支持时自动修复系统依赖（自动安装 <span class="mono">wireguard-tools</span> / <span class="mono">wireguard-dkms</span>）
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+                <input type="checkbox" v-model="sysConfig.warp.host_egress_auto_mtu" />
+                自动探测并优化宿主机 <span class="mono">warp0</span> 最佳 MTU（配合 TCP MSS 钳位与 <span class="mono">tcp_mtu_probing</span>，异常自动回退 <span class="mono">1280</span>）
               </label>
               <div v-if="status?.runtime?.kernel_wg" class="flex between wrap gap-2 muted" style="font-size:12px;">
                 <span>

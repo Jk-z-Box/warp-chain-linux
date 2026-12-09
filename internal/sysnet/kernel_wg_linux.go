@@ -429,3 +429,115 @@ func UpdateKernelWGEndpoint(peerPubKey, epIP string, epPort int, egressMode stri
 	go triggerWarp0Handshake(egressMode)
 	return nil
 }
+
+// KernelWGCurrentMTU returns the current MTU of warp0 when kernel_wg is active, or 0 otherwise.
+func KernelWGCurrentMTU() int {
+	if HostEgressEngine() != "kernel_wg" {
+		return 0
+	}
+	iface, err := net.InterfaceByName(HostEgressIface)
+	if err != nil {
+		return 0
+	}
+	return iface.MTU
+}
+
+// SetKernelWGMTU sets the MTU of the active kernel WireGuard warp0 interface (clamped 1280..1440).
+func SetKernelWGMTU(mtu int) error {
+	if mtu < 1280 {
+		mtu = 1280
+	} else if mtu > 1440 {
+		mtu = 1440
+	}
+	hostEgressOpMu.Lock()
+	defer hostEgressOpMu.Unlock()
+	if HostEgressEngine() != "kernel_wg" {
+		return nil
+	}
+	_, err := runNetTool("ip", "link", "set", "dev", HostEgressIface, "mtu", strconv.Itoa(mtu))
+	return err
+}
+
+func detectOuterMTUForEndpoint(endpointIP string) (int, string) {
+	clean := strings.Trim(strings.TrimSpace(endpointIP), "[]")
+	ip := net.ParseIP(clean)
+	if ip != nil {
+		family := "-4"
+		if ip.To4() == nil {
+			family = "-6"
+		}
+		markHex := fmt.Sprintf("0x%x", HostEgressMark)
+		out, err := exec.Command(findNetTool("ip"), family, "-o", "route", "get", clean, "mark", markHex).CombinedOutput()
+		if err == nil {
+			dev := parseRouteDev(string(out))
+			if dev != "" && dev != HostEgressIface {
+				if iface, iErr := net.InterfaceByName(dev); iErr == nil && iface.MTU >= 1280 {
+					return iface.MTU, dev
+				}
+			}
+		}
+	}
+	return 1500, ""
+}
+
+func probeWarp0MTUDF(ctx context.Context, mtu int, egressMode string) bool {
+	runPing := func(args ...string) bool {
+		pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return exec.CommandContext(pCtx, findNetTool(args[0]), args[1:]...).Run() == nil
+	}
+	if egressMode != "ipv6" {
+		payload := mtu - 28 // 20B IPv4 + 8B ICMP
+		if payload < 1200 {
+			return false
+		}
+		if !runPing("ping", "-4", "-I", HostEgressIface, "-M", "do", "-c", "2", "-W", "1", "-s", strconv.Itoa(payload), "1.1.1.1") {
+			return false
+		}
+	}
+	if egressMode != "ipv4" {
+		payload := mtu - 48 // 40B IPv6 + 8B ICMPv6
+		if payload < 1200 {
+			return false
+		}
+		if !runPing("ping", "-6", "-I", HostEgressIface, "-M", "do", "-c", "2", "-W", "1", "-s", strconv.Itoa(payload), "2606:4700:4700::1111") {
+			if !runPing("ping6", "-I", HostEgressIface, "-M", "do", "-c", "2", "-W", "1", "-s", strconv.Itoa(payload), "2606:4700:4700::1111") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ProbeAndApplyOptimalWarp0MTU probes the highest safe DF-verified MTU for warp0
+// based on the outer interface MTU and endpoint IP family, falling back to 1280 on failure.
+func ProbeAndApplyOptimalWarp0MTU(ctx context.Context, endpointIP, egressMode string) (chosenMTU, outerMTU int, outerDev string, err error) {
+	if HostEgressEngine() != "kernel_wg" {
+		return 0, 0, "", nil
+	}
+	if _, ok := KernelWGLatestHandshakeAge(); !ok {
+		triggerWarp0Handshake(egressMode)
+	}
+	outerMTU, outerDev = detectOuterMTUForEndpoint(endpointIP)
+	cands := BuildWarp0MTUCandidates(outerMTU, endpointIP)
+	if len(cands) <= 1 {
+		err = SetKernelWGMTU(1280)
+		return 1280, outerMTU, outerDev, err
+	}
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		if cand <= 1280 {
+			break
+		}
+		if sErr := SetKernelWGMTU(cand); sErr != nil {
+			continue
+		}
+		if probeWarp0MTUDF(ctx, cand, egressMode) {
+			return cand, outerMTU, outerDev, nil
+		}
+	}
+	err = SetKernelWGMTU(1280)
+	return 1280, outerMTU, outerDev, err
+}

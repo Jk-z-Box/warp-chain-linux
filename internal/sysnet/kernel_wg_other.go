@@ -31,3 +31,15 @@ func KernelWGLatestHandshakeAge() (time.Duration, bool) {
 func UpdateKernelWGEndpoint(_, _ string, _ int, _ string) error {
 	return nil
 }
+
+func KernelWGCurrentMTU() int {
+	return 0
+}
+
+func SetKernelWGMTU(_ int) error {
+	return nil
+}
+
+func ProbeAndApplyOptimalWarp0MTU(_ context.Context, _, _ string) (int, int, string, error) {
+	return 0, 0, "", nil
+}

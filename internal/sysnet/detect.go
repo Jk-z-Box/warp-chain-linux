@@ -131,3 +131,55 @@ func parseWGHandshakeOutput(out string) (int64, bool) {
 	}
 	return latest, true
 }
+
+// ComputeSafeMaxWarp0MTU derives the conservative upper inner MTU for warp0
+// given the outer interface MTU and endpoint IP family (60B IPv4/UDP/WG or 80B IPv6/UDP/WG + 20B margin).
+func ComputeSafeMaxWarp0MTU(outerMTU int, endpointIP string) int {
+	if outerMTU <= 0 {
+		outerMTU = 1500
+	}
+	overhead := 60
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(endpointIP), "[]"))
+	if ip != nil && ip.To4() == nil {
+		overhead = 80
+	}
+	safeMax := outerMTU - overhead - 20
+	if safeMax < 1280 {
+		return 1280
+	}
+	if safeMax > 1420 {
+		return 1420
+	}
+	return safeMax
+}
+
+// BuildWarp0MTUCandidates returns descending probe MTU candidates ending at 1280.
+func BuildWarp0MTUCandidates(outerMTU int, endpointIP string) []int {
+	safeMax := ComputeSafeMaxWarp0MTU(outerMTU, endpointIP)
+	if safeMax <= 1280 {
+		return []int{1280}
+	}
+	var out []int
+	seen := make(map[int]bool)
+	add := func(v int) {
+		if v >= 1280 && v <= safeMax && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	add(safeMax)
+	for _, std := range []int{1420, 1400, 1380, 1340, 1280} {
+		add(std)
+	}
+	return out
+}
+
+func parseRouteDev(out string) string {
+	fields := strings.Fields(out)
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "dev" {
+			return fields[i+1]
+		}
+	}
+	return ""
+}

@@ -47,6 +47,7 @@ type WarpConfig struct {
 	EgressIPMode      string `json:"egress_ip_mode"`     // dual (default) | ipv4 | ipv6
 	HostEgressEnabled bool   `json:"host_egress_enabled"`
 	AutoRepairKernel  bool   `json:"auto_repair_kernel"` // auto-install wireguard-tools/wireguard-dkms when kernel WG missing
+	HostEgressAutoMTU bool   `json:"host_egress_auto_mtu"` // auto-probe optimal warp0 MTU (with fallback to 1280)
 	TransportPref     string `json:"transport_pref"`     // auto | wg | masque | h3 | h2
 	DefaultSNI        string `json:"default_sni"`
 	MTU               int    `json:"mtu"`
@@ -228,8 +229,9 @@ func Default() *AppConfig {
 			},
 			Warp: WarpConfig{
 				IPMode:           "auto",
-				EgressIPMode:     "dual",
-				AutoRepairKernel: true,
+				EgressIPMode:      "dual",
+				AutoRepairKernel:  true,
+				HostEgressAutoMTU: true,
 				TransportPref:    "auto",
 				DefaultSNI:    "consumer-masque.cloudflareclient.com",
 				MTU:           1280,
@@ -251,7 +253,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 7,
+		SchemaVersion: 8,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -429,8 +431,10 @@ func (c *AppConfig) EnsureDefaults() {
 	if c.Warp.MTU <= 0 {
 		c.Warp.MTU = 1280
 	}
-	if c.Warp.WGMTU <= 0 {
+	if c.Warp.WGMTU <= 0 || c.Warp.WGMTU < 1280 {
 		c.Warp.WGMTU = 1280
+	} else if c.Warp.WGMTU > 1440 {
+		c.Warp.WGMTU = 1440
 	}
 	if c.Warp.WGReserved == nil {
 		c.Warp.WGReserved = []int{}
@@ -555,6 +559,11 @@ func (c *AppConfig) EnsureDefaults() {
 		sc.UnlockMonitor.RealtimeEvent = true
 		sc.UnlockMonitor.SwitchGate = true
 		sc.SchemaVersion = 7
+	}
+	// Migrate v1.7.0..v1.7.4 -> v1.7.5 (SchemaVersion < 8): auto-probe optimal kernel warp0 MTU
+	if sc.SchemaVersion < 8 {
+		c.Warp.HostEgressAutoMTU = true
+		sc.SchemaVersion = 8
 	}
 	switch sc.UnlockMonitor.StackPolicy {
 	case "either", "both", "ipv4", "ipv6":

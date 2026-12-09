@@ -72,16 +72,16 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if cfg.Web.Username != "ZjkBox" {
 		t.Fatalf("preserved username lost: %s", cfg.Web.Username)
 	}
-	if cfg.Scanner.SchemaVersion != 7 {
-		t.Fatalf("expected migrated schema_version=7, got %d", cfg.Scanner.SchemaVersion)
+	if cfg.Scanner.SchemaVersion != 8 {
+		t.Fatalf("expected migrated schema_version=8, got %d", cfg.Scanner.SchemaVersion)
 	}
 	if cfg.Scanner.SelectionMode != "latency" || cfg.Scanner.SwitchLatencyDeltaMs != 15 || cfg.Scanner.SwitchCooldownMin != 3 {
 		t.Fatalf("v1.3 latency-first defaults not set: mode=%s delta=%.1f cd=%d",
 			cfg.Scanner.SelectionMode, cfg.Scanner.SwitchLatencyDeltaMs, cfg.Scanner.SwitchCooldownMin)
 	}
-	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 || cfg.Warp.HostEgressEnabled || !cfg.Warp.AutoRepairKernel {
-		t.Fatalf("v1.3/v1.6 warp defaults mismatch: egress=%s slots=%d host_egress=%v auto_repair=%v",
-			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots, cfg.Warp.HostEgressEnabled, cfg.Warp.AutoRepairKernel)
+	if cfg.Warp.EgressIPMode != "dual" || cfg.Warp.ActiveSlots != 5 || cfg.Warp.HostEgressEnabled || !cfg.Warp.AutoRepairKernel || !cfg.Warp.HostEgressAutoMTU {
+		t.Fatalf("v1.3/v1.6/v1.7.5 warp defaults mismatch: egress=%s slots=%d host_egress=%v auto_repair=%v auto_mtu=%v",
+			cfg.Warp.EgressIPMode, cfg.Warp.ActiveSlots, cfg.Warp.HostEgressEnabled, cfg.Warp.AutoRepairKernel, cfg.Warp.HostEgressAutoMTU)
 	}
 	if cfg.Paths.WGHostAccount != "/etc/warp-chain/wg-host-account.json" {
 		t.Fatalf("wg_host_account default mismatch: %q", cfg.Paths.WGHostAccount)
@@ -94,6 +94,7 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	if err := cfg.Update(func(c *AppConfig) error {
 		c.Warp.HostEgressEnabled = true
 		c.Warp.AutoRepairKernel = false
+		c.Warp.HostEgressAutoMTU = false
 		c.Scanner.UnlockMonitor.Enabled = false
 		c.Scanner.UnlockMonitor.RealtimeEvent = false
 		c.Scanner.UnlockMonitor.SwitchGate = false
@@ -114,6 +115,9 @@ func TestConfigBackwardCompatibleMigration(t *testing.T) {
 	}
 	if reloaded.Warp.AutoRepairKernel {
 		t.Fatal("warp.auto_repair_kernel=false was overwritten on reload")
+	}
+	if reloaded.Warp.HostEgressAutoMTU {
+		t.Fatal("warp.host_egress_auto_mtu=false was overwritten on reload")
 	}
 	if reloaded.Scanner.UnlockMonitor.Enabled {
 		t.Fatal("unlock_monitor.enabled=false was overwritten on reload")

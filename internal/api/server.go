@@ -1424,6 +1424,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		c.Warp.EgressIPMode = incoming.Warp.EgressIPMode
 		c.Warp.HostEgressEnabled = incoming.Warp.HostEgressEnabled
 		c.Warp.AutoRepairKernel = incoming.Warp.AutoRepairKernel
+		c.Warp.HostEgressAutoMTU = incoming.Warp.HostEgressAutoMTU
 		c.Warp.TransportPref = incoming.Warp.TransportPref
 		c.Warp.DefaultSNI = incoming.Warp.DefaultSNI
 		c.Warp.MTU = incoming.Warp.MTU
@@ -1435,7 +1436,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Warp.LicenseKey = incoming.Warp.LicenseKey
 		c.Warp.TeamJWT = incoming.Warp.TeamJWT
-		incoming.Scanner.SchemaVersion = 6
+		incoming.Scanner.SchemaVersion = 8
 		c.Scanner = incoming.Scanner
 		c.Network = incoming.Network
 		if incoming.Web.ListenAddr != "" {
@@ -1450,10 +1451,14 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	newSnap := s.cfg.Snapshot()
 	egressChanged := prevSnap.Warp.EgressIPMode != newSnap.Warp.EgressIPMode
 	hostEgressChanged := prevSnap.Warp.HostEgressEnabled != newSnap.Warp.HostEgressEnabled
+	mtuChanged := prevSnap.Warp.HostEgressAutoMTU != newSnap.Warp.HostEgressAutoMTU || prevSnap.Warp.WGMTU != newSnap.Warp.WGMTU
 	if hostEgressChanged && !newSnap.Warp.HostEgressEnabled {
 		_ = sysnet.CleanupHostEgress()
 	}
 	s.monitor.OnEgressConfigUpdated(r.Context(), egressChanged || hostEgressChanged)
+	if mtuChanged && newSnap.Warp.HostEgressEnabled {
+		s.monitor.OnHostEgressMTUConfigUpdated(r.Context())
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
