@@ -9,6 +9,7 @@ import (
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/store"
+	"github.com/Jk-z-Box/warp-chain-linux/internal/sysnet"
 	"github.com/Jk-z-Box/warp-chain-linux/internal/usque"
 )
 
@@ -324,6 +325,27 @@ func (m *Monitor) RunUnlockCheck(ctx context.Context, checkAll, allowAutoRefresh
 	return m.RunUnlockCheckWithReason(ctx, checkAll, allowAutoRefresh, reason)
 }
 
+func (m *Monitor) activeUnlockProbeTarget(snap config.ConfigData, primary *usque.SlotInfo) (socksAddr, epLabel string, ep *store.Endpoint, ok bool) {
+	if snap.Warp.HostEgressEnabled && sysnet.HostEgressEngine() == "kernel_wg" {
+		m.mu.Lock()
+		epLabel = m.hostEgressEndpoint
+		hostEP := m.hostEgressEP
+		m.mu.Unlock()
+		if epLabel == "" && primary != nil && primary.Endpoint != nil {
+			epLabel = fmt.Sprintf("%s:%d (%s)", primary.Endpoint.IP, primary.Endpoint.Port, primary.Endpoint.Transport)
+			hostEP = primary.Endpoint
+		}
+		return HostEgressProbeTarget, epLabel, hostEP, true
+	}
+	if primary == nil || primary.State != usque.SlotReady {
+		return "", "", nil, false
+	}
+	if primary.Endpoint != nil {
+		epLabel = fmt.Sprintf("%s:%d (%s)", primary.Endpoint.IP, primary.Endpoint.Port, primary.Endpoint.Transport)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", primary.Port), epLabel, primary.Endpoint, true
+}
+
 func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowAutoRefresh bool, triggerReason string) UnlockReport {
 	m.unlockOpMu.Lock()
 	defer m.unlockOpMu.Unlock()
@@ -331,7 +353,8 @@ func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowA
 	snap := m.cfg.Snapshot()
 	umCfg := snap.Scanner.UnlockMonitor
 	primary := m.usque.PrimaryInfo()
-	if primary == nil || primary.State != usque.SlotReady {
+	socksAddr, epLabel, probedEP, targetReady := m.activeUnlockProbeTarget(snap, primary)
+	if !targetReady {
 		return m.UnlockSnapshot()
 	}
 
@@ -350,7 +373,6 @@ func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowA
 		timeout = 8 * time.Second
 	}
 
-	socksAddr := fmt.Sprintf("127.0.0.1:%d", primary.Port)
 	checked := CheckUnlockServices(ctx, socksAddr, serviceIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 	merged := mergeUnlockResults(prevReport.Services, checked, !checkAll && len(serviceIDs) > 0)
 	passed, failedIDs := EvaluateUnlockRequirement(merged, umCfg)
@@ -364,12 +386,8 @@ func (m *Monitor) RunUnlockCheckWithReason(ctx context.Context, checkAll, allowA
 	m.lastUnlockAt = time.Now()
 	m.mu.Unlock()
 
-	epLabel := ""
-	if primary.Endpoint != nil {
-		epLabel = fmt.Sprintf("%s:%d (%s)", primary.Endpoint.IP, primary.Endpoint.Port, primary.Endpoint.Transport)
-	}
 	scopeKey := buildUnlockScopeKey(epLabel, exitV4, exitV6)
-	m.recordSlotUnlockCache(primary.Endpoint, passed, failedIDs)
+	m.recordSlotUnlockCache(probedEP, passed, failedIDs)
 	m.recordUnlockVerified(scopeKey)
 
 	rateLimitReason := detectUnlockRateLimit(merged, umCfg.StackPolicy)
@@ -479,9 +497,12 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		if v4 == "" {
 			v4 = m.exitIP
 		}
+		hostLabel := m.hostEgressEndpoint
 		m.mu.Unlock()
 		epLabel := ""
-		if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
+		if snap.Warp.HostEgressEnabled && sysnet.HostEgressEngine() == "kernel_wg" && hostLabel != "" {
+			epLabel = hostLabel
+		} else if p := m.usque.PrimaryInfo(); p != nil && p.Endpoint != nil {
 			epLabel = fmt.Sprintf("%s:%d (%s)", p.Endpoint.IP, p.Endpoint.Port, p.Endpoint.Transport)
 		}
 
@@ -555,6 +576,9 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 				m.mu.Lock()
 				m.lastSwitchAt = time.Now()
 				m.mu.Unlock()
+				if snap.Warp.HostEgressEnabled {
+					_ = m.ForceSyncHostEgress(ctx, "解锁监控换出口")
+				}
 				m.refreshDualStackExit(ctx)
 				m.syncDBSlotStatuses()
 				msg := fmt.Sprintf("Tier-1 切换至实时槽位 %s (%s) 通过解锁检测", sl.Tag, newLabel)
@@ -655,9 +679,13 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		}
 		if reRegOK {
 			_ = m.usque.RestartAllLiveSlots(ctx)
+			if snap.Warp.HostEgressEnabled {
+				_ = m.ForceSyncHostEgress(ctx, "解锁重注册切换")
+			}
 			m.refreshDualStackExit(ctx)
-			if p := m.usque.PrimaryInfo(); p != nil && p.State == usque.SlotReady {
-				res := CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
+			p := m.usque.PrimaryInfo()
+			if probeAddr, _, _, ready := m.activeUnlockProbeTarget(snap, p); ready {
+				res := CheckUnlockServices(ctx, probeAddr, nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 				ok, failedIDs := EvaluateUnlockRequirement(res, umCfg)
 				msg := fmt.Sprintf("Tier-3 已重新注册免费 WARP 凭据并重启全部槽位（检测=%v, 未通过=%v）", ok, failedIDs)
 				m.bus.Infof("unlock", "%s", msg)
@@ -668,8 +696,8 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 
 	// Re-probe current active once so report stays accurate even if rotation didn't improve unlock
 	var latestRes []ServiceUnlockResult
-	if p := m.usque.PrimaryInfo(); p != nil && p.State == usque.SlotReady {
-		latestRes = CheckUnlockServices(ctx, fmt.Sprintf("127.0.0.1:%d", p.Port), nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
+	if probeAddr, _, _, ready := m.activeUnlockProbeTarget(snap, m.usque.PrimaryInfo()); ready {
+		latestRes = CheckUnlockServices(ctx, probeAddr, nil, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
 	}
 	okNow, failedNow := EvaluateUnlockRequirement(latestRes, umCfg)
 	msg := fmt.Sprintf("已轮换检测备用槽位与节点（未找到全部解锁 [%s] 的新出口；同一 Cloudflare 机房可能共享出口段）", strings.Join(failedNow, ","))

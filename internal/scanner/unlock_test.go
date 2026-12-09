@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -414,5 +415,59 @@ func TestSlotUnlockGateAndBackoff(t *testing.T) {
 	m.mu.Unlock()
 	if active, _, _ := m.IsUnlockBackoffActive(); active {
 		t.Fatal("expected backoff to clear when exit IP changes")
+	}
+}
+
+func TestHostEgressProbeTargetAndStickyExclusion(t *testing.T) {
+	// Verify HostEgressProbeTarget builds an HTTP client without error
+	c := newStackUnlockHTTPClient(HostEgressProbeTarget, 4, 3*time.Second, true, newDoHResolverCache(HostEgressProbeTarget, "dual"))
+	if c == nil || c.Transport == nil {
+		t.Fatal("expected non-nil HTTP client for HostEgressProbeTarget")
+	}
+
+	// Verify activeUnlockProbeTarget falls back to SOCKS5 when host egress is off
+	m := &Monitor{}
+	snap := config.ConfigData{}
+	snap.Warp.HostEgressEnabled = false
+	ep := store.Endpoint{IP: "2606:4700:d0::1", Port: 2408, Transport: "wg"}
+	primary := &usque.SlotInfo{Index: 1, Tag: "warp-slot-1", Port: 10801, State: usque.SlotReady, Endpoint: &ep}
+	addr, label, gotEP, ok := m.activeUnlockProbeTarget(snap, primary)
+	if !ok || addr != "127.0.0.1:10801" || label == "" || gotEP == nil {
+		t.Fatalf("unexpected probe target with host_egress=false: ok=%v addr=%q label=%q", ok, addr, label)
+	}
+
+	// Verify pickBestWGEndpointExcluding skips excluded endpoint and falls back only when no other exists
+	dbPath := filepath.Join(t.TempDir(), "sticky.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ep1 := store.Endpoint{IP: "2606:4700:d0::10", Port: 2408, IPVersion: 6, Transport: "wg", Status: "verified", Score: 90, TunRTTMs: 5}
+	ep2 := store.Endpoint{IP: "2606:4700:d0::20", Port: 500, IPVersion: 6, Transport: "wg", Status: "verified", Score: 85, TunRTTMs: 10}
+	if err := st.UpsertEndpoint(&ep1); err != nil {
+		t.Fatalf("UpsertEndpoint ep1: %v", err)
+	}
+	if err := st.UpsertEndpoint(&ep2); err != nil {
+		t.Fatalf("UpsertEndpoint ep2: %v", err)
+	}
+	allEPs, _ := st.ListEndpoints("all", "wg", 10)
+	for _, x := range allEPs {
+		_ = st.SetEndpointStatus(x.ID, "verified", nil)
+	}
+
+	m2 := &Monitor{
+		store:   st,
+		hasIPv4: true,
+		hasIPv6: true,
+	}
+	cfg := config.ConfigData{}
+	cfg.Warp.IPMode = "ipv6"
+	cfg.Warp.TransportPref = "wg"
+
+	picked := m2.pickBestWGEndpointExcluding(cfg, endpointKey(ep1))
+	if picked == nil || endpointKey(*picked) != endpointKey(ep2) {
+		t.Fatalf("expected ep2 when excluding ep1, got %+v", picked)
 	}
 }

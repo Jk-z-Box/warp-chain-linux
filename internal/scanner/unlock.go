@@ -17,7 +17,26 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const unlockUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const (
+	unlockUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	// HostEgressProbeTarget routes unlock & DoH probes directly out through the host's
+	// unmarked routing path (table 51888 -> warp0) instead of a local SOCKS5 slot.
+	HostEgressProbeTarget = "host:warp0"
+)
+
+func newUnmarkedHostHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	d := &net.Dialer{Timeout: timeout}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext:       d.DialContext,
+		},
+	}
+}
 
 var (
 	errNoStackRecord = errors.New("no DNS record for requested IP version")
@@ -190,7 +209,12 @@ func (c *dohResolverCache) queryDoH(ctx context.Context, host string, ipVer int)
 		}
 	}
 
-	httpClient := NewHTTPClient(c.socksAddr, "", 5*time.Second)
+	var httpClient *http.Client
+	if c.socksAddr == HostEgressProbeTarget {
+		httpClient = newUnmarkedHostHTTPClient(5 * time.Second)
+	} else {
+		httpClient = NewHTTPClient(c.socksAddr, "", 5*time.Second)
+	}
 	var lastErr error
 	for _, ep := range endpoints {
 		u := fmt.Sprintf("%s?name=%s&type=%s", ep, host, qtype)
@@ -246,11 +270,16 @@ func (c *dohResolverCache) queryDoH(ctx context.Context, host string, ipVer int)
 }
 
 func newStackUnlockHTTPClient(socksAddr string, ipVer int, timeout time.Duration, followRedirect bool, cache *dohResolverCache) *http.Client {
-	dialer, dialErr := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	directHost := socksAddr == HostEgressProbeTarget
+	var dialer proxy.Dialer
+	var dialErr error
+	if !directHost {
+		dialer, dialErr = proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	}
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if dialErr != nil {
+			if !directHost && dialErr != nil {
 				return nil, dialErr
 			}
 			host, port, err := net.SplitHostPort(addr)
@@ -270,6 +299,10 @@ func newStackUnlockHTTPClient(socksAddr string, ipVer int, timeout time.Duration
 				targetHost = ips[0]
 			}
 			targetAddr := net.JoinHostPort(targetHost, port)
+			if directHost {
+				d := &net.Dialer{Timeout: timeout}
+				return d.DialContext(ctx, network, targetAddr)
+			}
 			if cd, ok := dialer.(proxy.ContextDialer); ok {
 				return cd.DialContext(ctx, network, targetAddr)
 			}

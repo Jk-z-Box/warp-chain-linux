@@ -356,12 +356,49 @@ func ApplyKernelWGHostEgress(ctx context.Context, cfg KernelWGConfig) error {
 		return failSafe(err)
 	}
 	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+HostEgressIface+"/rp_filter", []byte("0"), 0644)
+	_ = os.WriteFile("/proc/sys/net/ipv4/tcp_mtu_probing", []byte("1"), 0644)
 
 	return applyPolicyRoutingUnlocked(cfg.EgressMode)
 }
 
-// UpdateKernelWGEndpoint hot-updates the active Cloudflare WireGuard endpoint on warp0 with zero downtime.
-func UpdateKernelWGEndpoint(peerPubKey, epIP string, epPort int) error {
+// KernelWGLatestHandshakeAge returns the time elapsed since the last completed
+// WireGuard handshake on warp0, or (_, false) if no handshake has occurred yet.
+func KernelWGLatestHandshakeAge() (time.Duration, bool) {
+	if HostEgressEngine() != "kernel_wg" {
+		return 0, false
+	}
+	out, err := exec.Command(findNetTool("wg"), "show", HostEgressIface, "latest-handshakes").CombinedOutput()
+	if err != nil {
+		return 0, false
+	}
+	ts, ok := parseWGHandshakeOutput(string(out))
+	if !ok {
+		return 0, false
+	}
+	age := time.Since(time.Unix(ts, 0))
+	if age < 0 {
+		age = 0
+	}
+	return age, true
+}
+
+func triggerWarp0Handshake(egressMode string) {
+	target := "1.1.1.1:443"
+	if egressMode == "ipv6" {
+		target = "[2606:4700:4700::1111]:443"
+	}
+	// Unmarked dialer sends a single packet out via table 51888 -> warp0
+	// to initiate the Noise handshake immediately without waiting for keepalive.
+	c, err := net.DialTimeout("tcp", target, 1500*time.Millisecond)
+	if err == nil {
+		_ = c.Close()
+	}
+}
+
+// UpdateKernelWGEndpoint atomically resets the peer Noise session on warp0 and rebinds
+// to the new Cloudflare endpoint so the handshake finishes in ~1 RTT instead of stalling
+// 15-20 seconds waiting for REKEY_TIMEOUT.
+func UpdateKernelWGEndpoint(peerPubKey, epIP string, epPort int, egressMode string) error {
 	hostEgressOpMu.Lock()
 	defer hostEgressOpMu.Unlock()
 
@@ -372,6 +409,23 @@ func UpdateKernelWGEndpoint(peerPubKey, epIP string, epPort int) error {
 		return fmt.Errorf("invalid endpoint update params")
 	}
 	epStr := net.JoinHostPort(strings.Trim(epIP, "[]"), strconv.Itoa(epPort))
-	_, err := runNetTool("wg", "set", HostEgressIface, "peer", peerPubKey, "endpoint", epStr)
-	return err
+	allowedIPs := "0.0.0.0/0,::/0"
+	switch egressMode {
+	case "ipv4":
+		allowedIPs = "0.0.0.0/0"
+	case "ipv6":
+		allowedIPs = "::/0"
+	}
+
+	_, _ = runNetTool("wg", "set", HostEgressIface, "peer", peerPubKey, "remove")
+	if _, err := runNetTool("wg", "set", HostEgressIface,
+		"peer", peerPubKey,
+		"endpoint", epStr,
+		"allowed-ips", allowedIPs,
+		"persistent-keepalive", "25",
+	); err != nil {
+		return err
+	}
+	go triggerWarp0Handshake(egressMode)
+	return nil
 }

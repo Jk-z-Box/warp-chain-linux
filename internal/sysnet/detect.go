@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,4 +112,22 @@ func fetchPublicIP(ctx context.Context, network string, urls []string) string {
 		}
 	}
 	return ""
+}
+
+func parseWGHandshakeOutput(out string) (int64, bool) {
+	var latest int64
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		ts, err := strconv.ParseInt(fields[len(fields)-1], 10, 64)
+		if err == nil && ts > latest {
+			latest = ts
+		}
+	}
+	if latest <= 0 {
+		return 0, false
+	}
+	return latest, true
 }

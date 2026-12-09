@@ -503,6 +503,92 @@ func ProbeDualStackExitThroughSocks(ctx context.Context, socksAddr string) (ipv4
 	return ipv4, ipv6
 }
 
+// ProbeHostWarp0Health probes Cloudflare's cdn-cgi/trace directly through the host's unmarked
+// default egress (table 51888 -> warp0) and verifies warp=on/plus so broken or bypassed routes
+// are detected immediately.
+func ProbeHostWarp0Health(ctx context.Context, egressMode string) (rttMs float64, ipv4, ipv6, colo, loc string, ok bool) {
+	probeTrace := func(traceURL string) (lat float64, ip, c, l string) {
+		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		client := newUnmarkedHostHTTPClient(4 * time.Second)
+		req, err := http.NewRequestWithContext(pCtx, http.MethodGet, traceURL, nil)
+		if err != nil {
+			return 0, "", "", ""
+		}
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, "", "", ""
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 {
+			return 0, "", "", ""
+		}
+		var warpState string
+		for _, line := range strings.Split(string(b), "\n") {
+			kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			switch kv[0] {
+			case "ip":
+				ip = strings.TrimSpace(kv[1])
+			case "colo":
+				c = strings.TrimSpace(kv[1])
+			case "loc":
+				l = strings.TrimSpace(kv[1])
+			case "warp":
+				warpState = strings.ToLower(strings.TrimSpace(kv[1]))
+			}
+		}
+		if warpState != "on" && warpState != "plus" {
+			return 0, "", "", ""
+		}
+		elapsed := float64(time.Since(t0).Microseconds()) / 1000.0
+		return elapsed, ip, c, l
+	}
+
+	var wg sync.WaitGroup
+	var r4, r6 float64
+	var c4, l4, c6, l6 string
+
+	if egressMode != "ipv6" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r4, ipv4, c4, l4 = probeTrace("https://1.1.1.1/cdn-cgi/trace")
+		}()
+	}
+	if egressMode != "ipv4" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r6, ipv6, c6, l6 = probeTrace("https://[2606:4700:4700::1111]/cdn-cgi/trace")
+		}()
+	}
+	wg.Wait()
+
+	if r6 > 0 {
+		rttMs = r6
+	}
+	if r4 > 0 && (rttMs == 0 || r4 < rttMs) {
+		rttMs = r4
+	}
+	if c6 != "" {
+		colo = c6
+	} else {
+		colo = c4
+	}
+	if l6 != "" {
+		loc = l6
+	} else {
+		loc = l4
+	}
+	ok = ipv4 != "" || ipv6 != ""
+	return rttMs, ipv4, ipv6, colo, loc, ok
+}
+
 // ProbeEndpointByMode probes a single endpoint according to the stage probe mode:
 // "masque_tunnel" (warpscout single-target or active SOCKS), "tls_mtls", or "tcp".
 func ProbeEndpointByMode(

@@ -5,6 +5,7 @@ package sysnet
 import (
 	"context"
 	"runtime"
+	"time"
 )
 
 func InspectKernelWG() KernelWGStatus {
@@ -23,6 +24,10 @@ func ApplyKernelWGHostEgress(_ context.Context, _ KernelWGConfig) error {
 	return nil
 }
 
-func UpdateKernelWGEndpoint(_, _ string, _ int) error {
+func KernelWGLatestHandshakeAge() (time.Duration, bool) {
+	return 0, false
+}
+
+func UpdateKernelWGEndpoint(_, _ string, _ int, _ string) error {
 	return nil
 }
