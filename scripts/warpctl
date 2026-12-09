@@ -122,10 +122,11 @@ cmd_status() {
       "$(jq -r '.scanner.unlock_monitor.stack_policy // "either"' "$CONFIG_FILE")" \
       "$(jq -r '.unlock.required_passed // false' "$STATE_FILE")" \
       "$(jq -r '[.unlock.services[]? | "\(.id)=v4:\(.ipv4.status // "-")/v6:\(.ipv6.status // "-")"] | join(" ")' "$STATE_FILE")"
-    printf "  宿主机出口 : 配置=%s | 引擎=%s | 状态=%s | 内核WG=%s\n" \
+    printf "  宿主机出口 : 配置=%s | 引擎=%s | 状态=%s | 端点=%s | 内核WG=%s\n" \
       "$(jq -r '.host_egress_enabled // false' "$STATE_FILE")" \
       "$(jq -r '.host_egress_engine // "off"' "$STATE_FILE")" \
       "$(jq -r 'if (.host_egress_active // false) then "warp0已接管" else "仅代理端口" end' "$STATE_FILE")" \
+      "$(jq -r '.host_egress_endpoint // "-"' "$STATE_FILE")" \
       "$(jq -r 'if (.kernel_wg.supported // false) then "就绪(" + (.kernel_wg.kernel_version // "") + ")" else "未就绪(module=\(.kernel_wg.module_available // false),wg=\(.kernel_wg.wg_tool_installed // false))" end' "$STATE_FILE")"
     printf "  优选扫描   : running=%s | 今日次数=%s | phase=%s\n" \
       "$(jq -r '.scan.running' "$STATE_FILE")" \

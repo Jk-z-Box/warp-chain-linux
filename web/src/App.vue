@@ -473,6 +473,25 @@ function hostEgressEngineText(rt: any): string {
   return rt?.host_egress_engine === 'kernel_wg' ? '内核 WireGuard 极速 (warp0)' : '用户态混合栈 (warp0)'
 }
 
+function isKernelWGHostEgress(rt: any): boolean {
+  return !!(rt?.host_egress_active && rt?.host_egress_engine === 'kernel_wg')
+}
+
+function endpointMatchesHostEgress(ep: any, hostLabel?: string): boolean {
+  if (!ep || !hostLabel) return false
+  const exact = `${ep.ip}:${ep.port} (${ep.transport})`
+  return hostLabel === exact || hostLabel.startsWith(`${ep.ip}:${ep.port} `)
+}
+
+function isSlotHostEgress(sl: any): boolean {
+  return isKernelWGHostEgress(status.value?.runtime) && endpointMatchesHostEgress(sl?.endpoint, status.value?.runtime?.host_egress_endpoint)
+}
+
+const isHostEgressSameAsPrimary = computed(() =>
+  isKernelWGHostEgress(status.value?.runtime) &&
+  endpointMatchesHostEgress(status.value?.runtime?.active_endpoint, status.value?.runtime?.host_egress_endpoint),
+)
+
 async function toggleUnlockRequired(id: string) {
   if (!sysConfig.value?.scanner?.unlock_monitor) return
   const cur: string[] = [...(sysConfig.value.scanner.unlock_monitor.required_services || [])]
@@ -1043,7 +1062,7 @@ function egressLabel(mode: string) {
       <div class="grid grid-4">
         <div class="card">
           <div class="flex between gap-2">
-            <span class="muted" style="font-size:12px;">当前主用 Endpoint</span>
+            <span class="muted" style="font-size:12px;">{{ isKernelWGHostEgress(status?.runtime) ? '代理池主用 Endpoint' : '当前主用 Endpoint' }}</span>
             <span class="badge" :class="status?.runtime?.active_endpoint?.transport==='wg'?'badge-green':'badge-blue'">
               {{ status?.runtime?.active_endpoint?.transport?.toUpperCase() || '-' }}
             </span>
@@ -1083,6 +1102,9 @@ function egressLabel(mode: string) {
           </div>
           <div class="mono break-all muted" style="font-size:12px;margin-bottom:8px;">
             v6: {{ status?.runtime?.exit_ipv6 || (sysConfig?.warp?.egress_ip_mode==='ipv4' ? '已禁用(仅v4)' : '探测中...') }}
+          </div>
+          <div v-if="status?.runtime?.host_egress_active && status?.runtime?.host_egress_endpoint" class="mono break-all" style="font-size:11px;color:#4ade80;margin-bottom:6px;">
+            warp0 节点: {{ status.runtime.host_egress_endpoint }}
           </div>
           <div class="flex between wrap gap-2" style="padding-top:6px;border-top:1px solid var(--border);">
             <span
@@ -1135,6 +1157,13 @@ function egressLabel(mode: string) {
               <input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.enabled" @change="toggleUnlockEnabled" />
               {{ sysConfig.scanner.unlock_monitor.enabled ? (sysConfig.scanner.unlock_monitor.realtime_event ? '实时监控已启用' : '已启用定时监控') : '解锁监控已关闭' }}
             </label>
+            <span
+              class="badge"
+              :class="isKernelWGHostEgress(status?.runtime) ? 'badge-purple' : 'badge-blue'"
+              :title="status?.runtime?.unlock?.endpoint || status?.runtime?.host_egress_endpoint || ''"
+            >
+              监测出口: {{ isKernelWGHostEgress(status?.runtime) ? '宿主机 warp0' : '代理池主槽位' }}
+            </span>
             <select
               v-if="sysConfig?.scanner?.unlock_monitor"
               class="input"
@@ -1211,6 +1240,7 @@ function egressLabel(mode: string) {
           <span v-if="status?.runtime?.unlock?.last_refresh_result || status?.runtime?.unlock?.checked_at">
             上次检测: {{ status?.runtime?.unlock?.checked_at ? formatTime(status.runtime.unlock.checked_at) : '-' }}
             <template v-if="status?.runtime?.unlock?.last_trigger_reason"> [{{ status.runtime.unlock.last_trigger_reason }}]</template>
+            <template v-if="status?.runtime?.unlock?.endpoint"> · 节点: {{ status.runtime.unlock.endpoint }}</template>
             <template v-if="status?.runtime?.unlock?.last_refresh_result"> · {{ status.runtime.unlock.last_refresh_result }}</template>
           </span>
         </div>
@@ -1224,6 +1254,19 @@ function egressLabel(mode: string) {
             <div class="muted" style="font-size:12px;">所有就绪槽位每 {{ sysConfig?.scanner?.latency_monitor_interval_sec ?? 10 }}s 并发真穿透测延；低于主用 {{ sysConfig?.scanner?.switch_latency_delta_ms ?? 15 }}ms 且过防抖冷却即 0ms 无缝接管。</div>
           </div>
           <span class="badge badge-muted">全部回环监听 127.0.0.1:{{ sysConfig?.warp?.base_slot_port ?? 10801 }}~{{ (sysConfig?.warp?.base_slot_port ?? 10801) + (status?.runtime?.slots?.length || 5) - 1 }}</span>
+        </div>
+        <div
+          v-if="isKernelWGHostEgress(status?.runtime)"
+          class="flex between wrap gap-2"
+          style="background:rgba(168,85,247,0.08);border:1px solid rgba(168,85,247,0.3);border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px;"
+        >
+          <div class="flex gap-2 wrap" style="align-items:center;">
+            <span class="badge badge-purple">宿主机全局出口 (warp0)</span>
+            <span class="mono break-all" style="font-weight:600;">{{ status?.runtime?.host_egress_endpoint || '同步中...' }}</span>
+          </div>
+          <span class="muted">
+            {{ isHostEgressSameAsPrimary ? '当前与代理池主槽位一致 · 常规槽位轮换时 warp0 保持粘性不中断' : '与代理池主槽位已解耦 · 保持粘性防断流（点击「切为主用」或「同步到 warp0」可手动对齐）' }}
+          </span>
         </div>
         <div class="table-wrap">
           <table>
@@ -1243,8 +1286,11 @@ function egressLabel(mode: string) {
               <tr v-for="(sl, idx) in sortedLiveSlots" :key="sl.index">
                 <td>
                   <span class="mono">{{ sl.tag }}</span>
-                  <span v-if="sl.role==='primary'" class="badge badge-green" style="margin-left:6px;">#1 主用生效</span>
+                  <span v-if="sl.role==='primary'" class="badge badge-green" style="margin-left:6px;">
+                    #{{ idx + 1 }} {{ isKernelWGHostEgress(status?.runtime) ? '代理池主用' : '主用生效' }}
+                  </span>
                   <span v-else-if="sl.state==='ready'" class="badge badge-blue" style="margin-left:6px;">#{{ idx + 1 }} 实时池</span>
+                  <span v-if="isSlotHostEgress(sl)" class="badge badge-purple" style="margin-left:6px;">宿主机 warp0</span>
                 </td>
                 <td class="mono">{{ sl.endpoint ? `${sl.endpoint.ip}:${sl.endpoint.port}` : '-' }}</td>
                 <td>
@@ -1260,8 +1306,32 @@ function egressLabel(mode: string) {
                 <td style="color:#4ade80;">{{ sl.endpoint?.speed_mbps ? sl.endpoint.speed_mbps.toFixed(1)+' Mbps' : '-' }}</td>
                 <td><span class="badge" :class="slotBadge(sl.state)">{{ sl.state }}</span></td>
                 <td>
-                  <button v-if="sl.endpoint && sl.role!=='primary'" class="btn btn-sm btn-green" @click="epAction(sl.endpoint.id, 'activate')">切为主用</button>
-                  <span v-else-if="sl.role==='primary'" class="muted" style="font-size:12px;">当前流量出口</span>
+                  <button
+                    v-if="sl.endpoint && sl.role!=='primary'"
+                    class="btn btn-sm btn-green"
+                    :title="isKernelWGHostEgress(status?.runtime) ? '切为代理池主用，并同步切换宿主机 warp0 出口' : '切为当前流量主出口'"
+                    @click="epAction(sl.endpoint.id, 'activate')"
+                  >
+                    切为主用
+                  </button>
+                  <template v-else-if="sl.role==='primary'">
+                    <template v-if="isKernelWGHostEgress(status?.runtime)">
+                      <span v-if="isSlotHostEgress(sl)" class="muted" style="font-size:12px;">代理池 + warp0 出口</span>
+                      <span v-else class="flex gap-1 wrap" style="align-items:center;">
+                        <span class="muted" style="font-size:12px;">代理池主出口</span>
+                        <button
+                          v-if="sl.endpoint?.transport==='wg'"
+                          class="btn btn-sm"
+                          style="padding:2px 7px;font-size:11px;"
+                          title="将此 WG 槽位同步设为宿主机 warp0 出口"
+                          @click="epAction(sl.endpoint.id, 'activate')"
+                        >
+                          同步到 warp0
+                        </button>
+                      </span>
+                    </template>
+                    <span v-else class="muted" style="font-size:12px;">当前流量出口</span>
+                  </template>
                 </td>
               </tr>
             </tbody>
