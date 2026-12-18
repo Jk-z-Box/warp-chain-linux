@@ -120,9 +120,11 @@ type Monitor struct {
 	hostEgressEP          *store.Endpoint
 	hostEgressMTU         int
 	hostEgressMTUMu       sync.Mutex
-	hostEgressFailCount   int
-	hostEgressSlowCount   int
-	lastHostEgressProbeAt time.Time
+	hostEgressFailCount      int
+	hostEgressSlowCount      int
+	hostEgressHealthyStreak  int
+	hostEgressLastMTUProbeAt time.Time
+	lastHostEgressProbeAt    time.Time
 	lastKernelWGKey       string
 	lastKernelEgressMode  string
 
@@ -2069,6 +2071,8 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 		m.hostEgressMTU = 0
 		m.hostEgressFailCount = 0
 		m.hostEgressSlowCount = 0
+		m.hostEgressHealthyStreak = 0
+		m.hostEgressLastMTUProbeAt = time.Time{}
 		m.lastKernelWGKey = ""
 		m.lastKernelEgressMode = ""
 		m.mu.Unlock()
@@ -2163,6 +2167,7 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 						}
 						m.hostEgressFailCount = 0
 						m.hostEgressSlowCount = 0
+						m.hostEgressHealthyStreak = 0
 						m.mu.Unlock()
 						if !sameBase {
 							m.bus.Infof("core", "VPS 宿主机默认出口已启用内核 WireGuard 极速通道 (warp0 -> %s, mtu=%d, egress=%s, Tailscale/LAN 已旁路)",
@@ -2193,6 +2198,8 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 	m.hostEgressMTU = 0
 	m.hostEgressFailCount = 0
 	m.hostEgressSlowCount = 0
+	m.hostEgressHealthyStreak = 0
+	m.hostEgressLastMTUProbeAt = time.Time{}
 	m.mu.Unlock()
 
 	if !m.singbox.UseHostTUN() {
@@ -2269,12 +2276,14 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 	if !ok || handshakeStale {
 		m.hostEgressFailCount++
 		m.hostEgressSlowCount = 0
+		m.hostEgressHealthyStreak = 0
 		if m.hostEgressFailCount >= 3 {
 			needFailover = true
 			failReason = fmt.Sprintf("探活失败 %d 次 (ok=%v, handshake_age=%s)", m.hostEgressFailCount, ok, age.Round(time.Second))
 		}
 	} else {
 		m.hostEgressFailCount = 0
+		m.hostEgressHealthyStreak++
 		if rttMs > 250 && bestPoolRTT > 0 && rttMs-bestPoolRTT > 100 {
 			m.hostEgressSlowCount++
 			if m.hostEgressSlowCount >= 3 {
@@ -2287,6 +2296,10 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 	}
 	curFails = m.hostEgressFailCount
 	curSlows = m.hostEgressSlowCount
+	healthyStreak := m.hostEgressHealthyStreak
+	lastMTUProbeAt := m.hostEgressLastMTUProbeAt
+	curEP := m.hostEgressEP
+	curLabel := m.hostEgressEndpoint
 	if m.hostEgressEP != nil {
 		curKey = endpointKey(*m.hostEgressEP)
 	}
@@ -2301,6 +2314,18 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 				m.bus.Infof("unlock", "检测到 warp0 出口 IP 变更 (v4: %s->%s, v6: %s->%s)，触发实时解锁校验", prevV4, v4, prevV6, v6)
 			}
 			m.ScheduleRealtimeUnlockCheck("warp0 出口 IP 变更")
+		}
+		if !handshakeStale && curEP != nil && curLabel != "" {
+			if curMTU := sysnet.KernelWGCurrentMTU(); shouldReprobeWarp0MTU(snap.Warp.HostEgressAutoMTU, curMTU, healthyStreak, lastMTUProbeAt, time.Now()) {
+				m.mu.Lock()
+				m.hostEgressHealthyStreak = 0
+				m.hostEgressLastMTUProbeAt = time.Now()
+				m.mu.Unlock()
+				if m.bus != nil {
+					m.bus.Infof("core", "warp0 已连续稳定运行，自动重新探测最佳 MTU...")
+				}
+				m.optimizeWarp0MTUAsync(*curEP, curLabel, snap.Warp.EgressIPMode, true, snap.Warp.WGMTU)
+			}
 		}
 	} else if !needFailover {
 		if curFails == 2 {
@@ -2336,6 +2361,19 @@ func (m *Monitor) runHostEgressHealthCycle(ctx context.Context) {
 		m.clearUnlockBackoffIfScopeChanged()
 		m.ScheduleRealtimeUnlockCheck("warp0 健康自愈切换")
 	}
+}
+
+func shouldReprobeWarp0MTU(autoMTU bool, curMTU, healthyStreak int, lastProbeAt, now time.Time) bool {
+	if !autoMTU || curMTU <= 0 || curMTU > 1280 {
+		return false
+	}
+	if healthyStreak < 12 {
+		return false
+	}
+	if !lastProbeAt.IsZero() && now.Sub(lastProbeAt) < 30*time.Minute {
+		return false
+	}
+	return true
 }
 
 func (m *Monitor) optimizeWarp0MTUAsync(ep store.Endpoint, epLabel, egressMode string, autoMTU bool, manualMTU int) {
@@ -2374,6 +2412,9 @@ func (m *Monitor) optimizeWarp0MTUAsync(ep store.Endpoint, epLabel, egressMode s
 			return
 		}
 
+		m.mu.Lock()
+		m.hostEgressLastMTUProbeAt = time.Now()
+		m.mu.Unlock()
 		pCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		chosen, outerMTU, outerDev, err := sysnet.ProbeAndApplyOptimalWarp0MTU(pCtx, ep.IP, egressMode)
