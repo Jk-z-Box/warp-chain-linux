@@ -536,7 +536,18 @@ function unlockBadge(st: string) {
 
 function unlockStatusLabel(s: any) {
   const reg = s.region ? ` (${s.region})` : ''
-  if (s.status === 'unlocked') return `已解锁${reg}`
+  if (s.status === 'unlocked') {
+    const v4 = s.ipv4?.status
+    const v6 = s.ipv6?.status
+    const otherBlocked = (st?: string) => st === 'blocked' || st === 'originals_only'
+    if (v4 === 'unlocked' && otherBlocked(v6)) {
+      return `已解锁 (仅v4${s.region ? '·' + s.region : ''})`
+    }
+    if (v6 === 'unlocked' && otherBlocked(v4)) {
+      return `已解锁 (仅v6${s.region ? '·' + s.region : ''})`
+    }
+    return `已解锁${reg}`
+  }
   if (s.status === 'partial') return `仅单栈解锁${reg}`
   if (s.status === 'originals_only') return `仅自制剧${reg}`
   if (s.status === 'blocked') return `受限${reg}`

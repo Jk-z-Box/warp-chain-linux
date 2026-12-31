@@ -8,12 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Jk-z-Box/warp-chain-linux/internal/config"
+	req "github.com/imroc/req/v3"
 	"golang.org/x/net/proxy"
 )
 
@@ -22,6 +24,9 @@ const (
 	// HostEgressProbeTarget routes unlock & DoH probes directly out through the host's
 	// unmarked routing path (table 51888 -> warp0) instead of a local SOCKS5 slot.
 	HostEgressProbeTarget = "host:warp0"
+
+	disneyBAMGridURL  = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
+	disneyBAMGridAuth = "ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84"
 )
 
 func newUnmarkedHostHTTPClient(timeout time.Duration) *http.Client {
@@ -99,30 +104,87 @@ var AllUnlockServices = []unlockServiceMeta{
 	{ID: "tiktok", Name: "TikTok", Category: "streaming"},
 }
 
+func makeCountrySet(codes ...string) map[string]bool {
+	m := make(map[string]bool, len(codes))
+	for _, c := range codes {
+		m[strings.ToUpper(c)] = true
+	}
+	return m
+}
+
 var (
 	reGeminiRegion           = regexp.MustCompile(`2,1,200,"([A-Z]{2,3})"`)
+	reYouTubeCountryCode     = regexp.MustCompile(`"countryCode":"([A-Z]{2})"`)
 	reYouTubeGL              = regexp.MustCompile(`"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"`)
 	reNetflixLocale          = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:-[a-z]{2})?/title/`)
 	reNetflixBareTitle       = regexp.MustCompile(`netflix\.com/title/`)
+	reNetflixPageCountry     = regexp.MustCompile(`"country"\s*:\s*"([A-Z]{2})"`)
+	reNetflixRequestCountry  = regexp.MustCompile(`"requestCountry"\s*:\s*\{\s*"id"\s*:\s*"([A-Z]{2})"`)
+	reNetflixPreferredLocale = regexp.MustCompile(`"preferredLocale"\s*:\s*\{\s*"country"\s*:\s*"([A-Z]{2})"`)
+	reNetflixGeoCountry      = regexp.MustCompile(`"geo"\s*:\s*\{[^}]*"country"\s*:\s*"([A-Z]{2})"`)
+	reNetflixDataCountry     = regexp.MustCompile(`data-country\s*=\s*"([A-Z]{2})"`)
+	reTikTokUniversalData    = regexp.MustCompile(`(?s)<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>`)
 	reTikTokAppContextRegion = regexp.MustCompile(`"webapp\.app-context":\{[^}]*"region":"([A-Za-z]{2})"`)
-	reTikTokRegion           = regexp.MustCompile(`"region":"([A-Za-z]{2})"`)
+	reChatGPTTitle           = regexp.MustCompile(`(?i)<title\b[^>]*>\s*ChatGPT(?:\s*:[^<]*)?\s*</title>`)
+	reDisneySupported        = regexp.MustCompile(`"inSupportedLocation"\s*:\s*(false|true)`)
+	reDisneyCountryCode      = regexp.MustCompile(`"countryCode"\s*:\s*"([A-Za-z]{2})"`)
 
-	blockedTraceLocs = map[string]bool{
-		"CN": true, "HK": true, "MO": true, "RU": true, "BY": true,
-		"KP": true, "IR": true, "SY": true, "CU": true,
+	chatgptSupportCountries = makeCountrySet(
+		"AL", "DZ", "AD", "AO", "AG", "AR", "AM", "AU", "AT", "AZ", "BS", "BD", "BB", "BE", "BZ", "BJ", "BT", "BA", "BW", "BR", "BG", "BF", "CV", "CA", "CL", "CO", "KM", "CR", "HR", "CY", "DK", "DJ", "DM", "DO", "EC", "SV", "EE", "FJ", "FI", "FR", "GA", "GM", "GE", "DE", "GH", "GR", "GD", "GT", "GN", "GW", "GY", "HT", "HN", "HU", "IS", "IN", "ID", "IQ", "IE", "IL", "IT", "JM", "JP", "JO", "KZ", "KE", "KI", "KW", "KG", "LV", "LB", "LS", "LR", "LI", "LT", "LU", "MG", "MW", "MY", "MV", "ML", "MT", "MH", "MR", "MU", "MX", "MC", "MN", "ME", "MA", "MZ", "MM", "NA", "NR", "NP", "NL", "NZ", "NI", "NE", "NG", "MK", "NO", "OM", "PK", "PW", "PA", "PG", "PE", "PH", "PL", "PT", "QA", "RO", "RW", "KN", "LC", "VC", "WS", "SM", "ST", "SN", "RS", "SC", "SL", "SG", "SK", "SI", "SB", "ZA", "ES", "LK", "SR", "SE", "CH", "TH", "TG", "TO", "TT", "TN", "TR", "TV", "UG", "AE", "US", "UY", "VU", "ZM", "BO", "BN", "CG", "CZ", "VA", "FM", "MD", "PS", "KR", "TW", "TZ", "TL", "GB", "AQ", "UA",
+	)
+	claudeSupportCountries = makeCountrySet(
+		"AL", "DZ", "AD", "AO", "AG", "AR", "AM", "AU", "AT", "AZ", "BS", "BH", "BD", "BB", "BE", "BZ",
+		"BJ", "BT", "BO", "BA", "BW", "BR", "BN", "BG", "BF", "BI", "CV", "KH", "CM", "CA", "TD", "CL",
+		"CO", "KM", "CG", "CR", "CI", "HR", "CY", "CZ", "DK", "DJ", "DM", "DO", "EC", "EG", "SV", "GQ",
+		"EE", "SZ", "FJ", "FI", "FR", "GA", "GM", "GE", "DE", "GH", "GR", "GD", "GT", "GN", "GW", "GY",
+		"HT", "HN", "HU", "IS", "IN", "ID", "IQ", "IE", "IL", "IT", "JM", "JP", "JO", "KZ", "KE", "KI",
+		"KW", "KG", "LA", "LV", "LB", "LS", "LR", "LI", "LT", "LU", "MG", "MW", "MY", "MV", "MT", "MH",
+		"MR", "MU", "MX", "FM", "MD", "MC", "MN", "ME", "MA", "MZ", "NA", "NR", "NP", "NL", "NZ", "NE",
+		"NG", "MK", "NO", "OM", "PK", "PW", "PS", "PA", "PG", "PY", "PE", "PH", "PL", "PT", "QA", "RO",
+		"RW", "KN", "LC", "VC", "WS", "SM", "ST", "SA", "SN", "RS", "SC", "SL", "SG", "SK", "SI", "SB",
+		"ZA", "KR", "ES", "LK", "SR", "SE", "CH", "TW", "TJ", "TZ", "TH", "TL", "TG", "TO", "TT", "TN",
+		"TR", "TM", "TV", "UG", "UA", "AE", "GB", "US", "UY", "UZ", "VU", "VA", "VN", "ZM", "ZW",
+	)
+	geminiSupportCountries = makeCountrySet(
+		"AX", "AL", "DZ", "AS", "AD", "AO", "AI", "AQ", "AG", "AR",
+		"AM", "AW", "AU", "AT", "AZ", "BH", "BD", "BB", "BE", "BZ",
+		"BJ", "BM", "BT", "BO", "BA", "BW", "BR", "IO", "VG", "BN",
+		"BG", "BF", "BI", "CV", "KH", "CM", "CA", "BQ", "KY", "CF",
+		"TD", "CL", "CX", "CC", "CO", "KM", "CK", "CR", "CI", "HR",
+		"CW", "CZ", "CD", "DK", "DJ", "DM", "DO", "EC", "EG", "SV",
+		"GQ", "ER", "EE", "SZ", "ET", "FK", "FO", "FJ", "FI", "FR",
+		"GF", "PF", "TF", "GA", "GE", "DE", "GH", "GI", "GR", "GL",
+		"GD", "GP", "GU", "GT", "GG", "GN", "GW", "GY", "HT", "HM",
+		"HN", "HU", "IS", "IN", "ID", "IQ", "IE", "IM", "IL", "IT",
+		"JM", "JP", "JE", "JO", "KZ", "KE", "KI", "XK", "KW", "KG",
+		"LA", "LV", "LB", "LS", "LR", "LY", "LI", "LT", "LU", "MG",
+		"MW", "MY", "MV", "ML", "MT", "MH", "MQ", "MR", "MU", "YT",
+		"MX", "FM", "MD", "MC", "MN", "ME", "MS", "MA", "MZ", "MM",
+		"NA", "NR", "NP", "NL", "NC", "NZ", "NI", "NE", "NG", "NU",
+		"NF", "MK", "MP", "NO", "OM", "PK", "PW", "PS", "PA", "PG",
+		"PY", "PE", "PH", "PN", "PL", "PT", "PR", "QA", "CY", "CG",
+		"RE", "RO", "RW", "BL", "SH", "KN", "LC", "MF", "PM", "VC",
+		"WS", "SM", "ST", "SA", "SN", "RS", "SC", "SL", "SG", "SX",
+		"SK", "SI", "SB", "SO", "ZA", "GS", "KR", "SS", "ES", "LK",
+		"SD", "SR", "SJ", "SE", "CH", "TW", "TJ", "TZ", "TH", "BS",
+		"GM", "TL", "TG", "TK", "TO", "TT", "TN", "TR", "TM", "TC",
+		"TV", "VI", "UG", "UA", "AE", "GB", "US", "UM", "UY", "UZ",
+		"VU", "VA", "VE", "VN", "WF", "EH", "YE", "ZM", "ZW",
+	)
+
+	blockedYouTubeLocs = makeCountrySet("CN", "RU", "BY", "KP", "IR", "SY", "CU")
+	blockedTikTokLocs  = makeCountrySet("CN", "HK", "IN", "RU", "KP", "IR", "SY", "CU")
+
+	aiWAFKeywords = []string{
+		"attention required",
+		"cf-chl",
+		"checking your browser",
+		"just a moment",
+		"access denied",
+		"request blocked",
+		"unusual traffic",
 	}
-	blockedYouTubeLocs = map[string]bool{
-		"CN": true, "RU": true, "BY": true, "KP": true, "IR": true,
-		"SY": true, "CU": true,
-	}
-	blockedTikTokLocs = map[string]bool{
-		"CN": true, "HK": true, "IN": true, "RU": true,
-		"KP": true, "IR": true, "SY": true, "CU": true,
-	}
-	blockedISO3Regions = map[string]string{
-		"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
-		"IRN": "IR", "PRK": "KP", "SYR": "SY", "CUB": "CU",
-	}
+
 	iso3To2 = map[string]string{
 		"USA": "US", "GBR": "GB", "JPN": "JP", "SGP": "SG", "KOR": "KR",
 		"TWN": "TW", "DEU": "DE", "FRA": "FR", "CAN": "CA", "AUS": "AU",
@@ -136,7 +198,18 @@ var (
 		"LUX": "LU", "ISL": "IS", "UKR": "UA", "NZL": "NZ", "ARE": "AE",
 		"SAU": "SA", "ISR": "IL", "ZAF": "ZA", "ARG": "AR", "CHL": "CL",
 		"COL": "CO", "PER": "PE", "KAZ": "KZ", "PAK": "PK", "BGD": "BD",
-		"LKA": "LK", "EGY": "EG", "NGA": "NG",
+		"LKA": "LK", "EGY": "EG", "NGA": "NG", "SRB": "RS", "CYP": "CY",
+		"MLT": "MT", "GEO": "GE", "ARM": "AM", "AZE": "AZ", "UZB": "UZ",
+		"KGZ": "KG", "TJK": "TJ", "MNG": "MN", "KHM": "KH", "LAO": "LA",
+		"BRN": "BN", "MMR": "MM", "NPL": "NP", "BTN": "BT", "MDV": "MV",
+		"QAT": "QA", "KWT": "KW", "OMN": "OM", "BHR": "BH", "JOR": "JO",
+		"LBN": "LB", "IRQ": "IQ", "MAR": "MA", "TUN": "TN", "DZA": "DZ",
+		"KEN": "KE", "GHA": "GH", "TZA": "TZ", "UGA": "UG", "ETH": "ET",
+		"URY": "UY", "PRY": "PY", "BOL": "BO", "ECU": "EC", "VEN": "VE",
+		"CRI": "CR", "PAN": "PA", "GTM": "GT", "HND": "HN", "SLV": "SV",
+		"NIC": "NI", "DOM": "DO", "JAM": "JM", "TTO": "TT", "BHS": "BS",
+		"PRI": "PR", "MDA": "MD", "ALB": "AL", "MKD": "MK", "BIH": "BA",
+		"MNE": "ME", "XKX": "XK", "TLS": "TL", "FJI": "FJ", "PNG": "PG",
 		"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
 		"IRN": "IR", "PRK": "KP", "SYR": "SY", "CUB": "CU",
 	}
@@ -218,13 +291,13 @@ func (c *dohResolverCache) queryDoH(ctx context.Context, host string, ipVer int)
 	var lastErr error
 	for _, ep := range endpoints {
 		u := fmt.Sprintf("%s?name=%s&type=%s", ep, host, qtype)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		req.Header.Set("Accept", "application/dns-json")
-		resp, err := httpClient.Do(req)
+		hreq.Header.Set("Accept", "application/dns-json")
+		resp, err := httpClient.Do(hreq)
 		if err != nil {
 			lastErr = err
 			continue
@@ -269,93 +342,128 @@ func (c *dohResolverCache) queryDoH(ctx context.Context, host string, ipVer int)
 	return nil, lastErr
 }
 
-func newStackUnlockHTTPClient(socksAddr string, ipVer int, timeout time.Duration, followRedirect bool, cache *dohResolverCache) *http.Client {
+// newStackUnlockReqClient builds a Chrome-impersonating TCP-only req/v3 client whose
+// DNS resolution is pinned to ipVer via dohResolverCache while preserving original TLS SNI.
+func newStackUnlockReqClient(socksAddr string, ipVer int, timeout time.Duration, followRedirect bool, cache *dohResolverCache) *req.Client {
 	directHost := socksAddr == HostEgressProbeTarget
 	var dialer proxy.Dialer
 	var dialErr error
 	if !directHost {
 		dialer, dialErr = proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
 	}
-	tr := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !directHost && dialErr != nil {
-				return nil, dialErr
-			}
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			targetHost := host
-			if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
-				if (ipVer == 4 && ip.To4() == nil) || (ipVer == 6 && ip.To4() != nil) {
-					return nil, errNoStackRecord
-				}
-			} else {
-				ips, rErr := cache.resolve(ctx, host, ipVer)
-				if rErr != nil {
-					return nil, rErr
-				}
-				targetHost = ips[0]
-			}
-			targetAddr := net.JoinHostPort(targetHost, port)
-			if directHost {
-				d := &net.Dialer{Timeout: timeout}
-				return d.DialContext(ctx, network, targetAddr)
-			}
-			if cd, ok := dialer.(proxy.ContextDialer); ok {
-				return cd.DialContext(ctx, network, targetAddr)
-			}
-			return dialer.Dial(network, targetAddr)
-		},
-	}
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-	}
+
+	c := req.C().
+		ImpersonateChrome().
+		DisableHTTP3().
+		SetTimeout(timeout).
+		DisableKeepAlives().
+		DisableAutoReadResponse().
+		SetCommonHeader("Accept-Language", "en-US,en;q=0.9")
+
 	if !followRedirect {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+		c.SetRedirectPolicy(req.NoRedirectPolicy())
+	} else {
+		c.SetRedirectPolicy(req.MaxRedirectPolicy(10))
 	}
-	return client
+
+	c.SetDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !directHost && dialErr != nil {
+			return nil, dialErr
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		targetHost := host
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if (ipVer == 4 && ip.To4() == nil) || (ipVer == 6 && ip.To4() != nil) {
+				return nil, errNoStackRecord
+			}
+		} else {
+			ips, rErr := cache.resolve(ctx, host, ipVer)
+			if rErr != nil {
+				return nil, rErr
+			}
+			targetHost = ips[0]
+		}
+		targetAddr := net.JoinHostPort(targetHost, port)
+		if directHost {
+			d := &net.Dialer{Timeout: timeout}
+			return d.DialContext(ctx, network, targetAddr)
+		}
+		if cd, ok := dialer.(proxy.ContextDialer); ok {
+			return cd.DialContext(ctx, network, targetAddr)
+		}
+		return dialer.Dial(network, targetAddr)
+	})
+	return c
 }
 
-func attachGoogleSorryGuard(c *http.Client) {
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if strings.Contains(strings.ToLower(req.URL.String()), "google.com/sorry") {
+func attachReqGoogleSorryGuard(c *req.Client) {
+	c.SetRedirectPolicy(func(r *http.Request, via []*http.Request) error {
+		if r != nil && r.URL != nil && strings.Contains(strings.ToLower(r.URL.String()), "google.com/sorry") {
 			return errGoogleSorry
 		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
 		return nil
+	})
+}
+
+func readReqBodyLimit(resp *req.Response, maxBytes int64) ([]byte, error) {
+	if resp == nil || resp.Response == nil || resp.Body == nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+	if maxBytes <= 0 {
+		maxBytes = 512 * 1024
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+}
+
+func closeReqBody(resp *req.Response) {
+	if resp != nil && resp.Response != nil && resp.Body != nil {
+		_ = resp.Body.Close()
 	}
 }
 
-func fetchTraceLoc(ctx context.Context, client *http.Client, traceURL string) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+func reqFinalURL(resp *req.Response, fallback string) string {
+	if resp != nil && resp.Response != nil && resp.Response.Request != nil && resp.Response.Request.URL != nil {
+		return resp.Response.Request.URL.String()
+	}
+	return fallback
+}
+
+func fetchTraceLocReq(ctx context.Context, client *req.Client, traceURL string) string {
+	resp, err := client.R().SetContext(ctx).Get(traceURL)
 	if err != nil {
 		return ""
 	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
+	b, _ := readReqBodyLimit(resp, 8*1024)
 	for _, line := range strings.Split(string(b), "\n") {
 		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
 		if len(kv) == 2 && kv[0] == "loc" {
-			return strings.ToUpper(strings.TrimSpace(kv[1]))
+			loc := strings.ToUpper(strings.TrimSpace(kv[1]))
+			if len(loc) == 2 && loc != "XX" {
+				return loc
+			}
 		}
 	}
 	return ""
 }
 
+func containsAnyLower(bodyLower string, keywords []string) bool {
+	for _, kw := range keywords {
+		if kw != "" && strings.Contains(bodyLower, strings.ToLower(kw)) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckUnlockServices runs dual-stack HTTP unlock probes concurrently over socksAddr.
-// If serviceIDs is empty, all 6 supported services are checked.
+// If serviceIDs is empty, all supported services are checked.
 func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []string, egressMode, stackPolicy string, timeout time.Duration) []ServiceUnlockResult {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -412,7 +520,11 @@ func CheckUnlockServices(ctx context.Context, socksAddr string, serviceIDs []str
 
 func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer int, timeout time.Duration, cache *dohResolverCache) (res StackUnlockResult) {
 	res = StackUnlockResult{Status: "error"}
-	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	svcTimeout := timeout
+	if id == "disney" && svcTimeout < 12*time.Second {
+		svcTimeout = 12 * time.Second
+	}
+	pCtx, cancel := context.WithTimeout(ctx, svcTimeout)
 	defer cancel()
 	start := time.Now()
 	defer func() {
@@ -421,19 +533,19 @@ func probeUnlockServiceStack(ctx context.Context, socksAddr, id string, ipVer in
 
 	switch id {
 	case "chatgpt":
-		probeChatGPT(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeChatGPT(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "claude":
-		probeClaude(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeClaude(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "gemini":
-		probeGemini(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeGemini(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "netflix":
-		probeNetflix(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeNetflix(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "youtube":
-		probeYouTube(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeYouTube(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "disney":
-		probeDisney(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeDisney(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	case "tiktok":
-		probeTikTok(pCtx, socksAddr, ipVer, timeout, cache, &res)
+		probeTikTok(pCtx, socksAddr, ipVer, svcTimeout, cache, &res)
 	default:
 		res.Detail = "unknown service"
 	}
@@ -618,117 +730,221 @@ func evalDualStackPass(v4, v6 StackUnlockResult, stackPolicy string) bool {
 	}
 }
 
+func parseChatGPTWebBody(statusCode int, body, loc string) (status string, unlocked bool, region, detail string, needFallback bool) {
+	if loc == "T1" {
+		region = "TOR"
+	} else if len(loc) == 2 {
+		region = loc
+	}
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, region, "HTTP 429 rate limited", false
+	}
+	lower := strings.ToLower(body)
+	// Explicit region/VPN block phrases (note: avoid matching bare "vpn" in normal JS/CSP config).
+	if strings.Contains(lower, "unsupported_country") ||
+		strings.Contains(lower, "services are not available in your country") ||
+		strings.Contains(lower, "openai's services are not available") ||
+		strings.Contains(lower, "you appear to be using a vpn") ||
+		strings.Contains(lower, "vpn detected") ||
+		strings.Contains(lower, "unable to load site") ||
+		statusCode == http.StatusUnavailableForLegalReasons {
+		if region != "" {
+			return "blocked", false, region, fmt.Sprintf("VPN/region blocked (%s)", region), false
+		}
+		return "blocked", false, "", "VPN/region blocked", false
+	}
+	if statusCode == http.StatusForbidden {
+		if containsAnyLower(lower, aiWAFKeywords) {
+			return "error", false, region, "WAF/captcha challenge", true
+		}
+		if region != "" && !chatgptSupportCountries[region] {
+			return "blocked", false, region, fmt.Sprintf("HTTP 403 (region=%s)", region), false
+		}
+		return "blocked", false, region, "HTTP 403 blocked", true
+	}
+	if statusCode == http.StatusOK {
+		if containsAnyLower(lower, aiWAFKeywords) {
+			return "error", false, region, "WAF/captcha challenge", true
+		}
+		if reChatGPTTitle.MatchString(body) {
+			if region == "TOR" || (region != "" && chatgptSupportCountries[region]) {
+				return "unlocked", true, region, fmt.Sprintf("Web entry (%s)", region), false
+			}
+			if region != "" {
+				return "blocked", false, region, fmt.Sprintf("unsupported region (%s)", region), false
+			}
+			return "unlocked", true, "", "Web entry", false
+		}
+		return "error", false, region, "Web entry unverified", true
+	}
+	return "error", false, region, fmt.Sprintf("HTTP %d", statusCode), true
+}
+
 func probeChatGPT(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
-	loc := fetchTraceLoc(ctx, c, "https://chatgpt.com/cdn-cgi/trace")
+	cNoRedir := newStackUnlockReqClient(socksAddr, ipVer, timeout, false, cache)
+	cFollow := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+	loc := fetchTraceLocReq(ctx, cNoRedir, "https://chatgpt.com/cdn-cgi/trace")
 	if loc != "" {
 		res.Region = loc
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.openai.com/v1/models", nil)
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	resp, err := c.Do(req)
+
+	resp, err := cFollow.R().SetContext(ctx).Get("https://chatgpt.com/")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	_ = resp.Body.Close()
+	b, _ := readReqBodyLimit(resp, 512*1024)
+	st, ok, reg, detail, needFallback := parseChatGPTWebBody(resp.StatusCode, string(b), loc)
+	if !needFallback {
+		res.Status, res.Unlocked, res.Region, res.Detail = st, ok, reg, detail
+		return
+	}
 
-	if blockedTraceLocs[loc] {
-		res.Status = "blocked"
-		res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
+	// Fallback: mobile status endpoints + compliance cookie_requirements (matching oneclickvirt/UnlockTests)
+	mobileOK := false
+	policyDenied := false
+	for _, ep := range []string{
+		"https://ios.chat.openai.com/public-api/mobile/server_status/v1",
+		"https://android.chat.openai.com/public-api/mobile/server_status/v1",
+	} {
+		mr, mErr := cNoRedir.R().SetContext(ctx).Get(ep)
+		if mErr != nil {
+			continue
+		}
+		mb, _ := readReqBodyLimit(mr, 32*1024)
+		mLow := strings.ToLower(string(mb))
+		if mr.StatusCode == http.StatusTooManyRequests {
+			res.Status, res.Unlocked, res.Region, res.Detail = "error", false, reg, "HTTP 429 rate limited"
+			return
+		}
+		if strings.Contains(mLow, "unsupported_country") {
+			policyDenied = true
+			continue
+		}
+		if mr.StatusCode == http.StatusOK && strings.Contains(mLow, `"status":"normal"`) {
+			mobileOK = true
+			break
+		}
+	}
+
+	if pr, pErr := cNoRedir.R().SetContext(ctx).
+		SetHeader("Accept", "application/json").
+		SetHeader("Origin", "https://platform.openai.com").
+		SetHeader("Referer", "https://platform.openai.com/").
+		Get("https://api.openai.com/compliance/cookie_requirements"); pErr == nil {
+		pb, _ := readReqBodyLimit(pr, 32*1024)
+		if strings.Contains(strings.ToLower(string(pb)), "unsupported_country") {
+			policyDenied = true
+		}
+	}
+
+	if policyDenied || (reg != "" && reg != "TOR" && !chatgptSupportCountries[reg]) {
+		res.Status, res.Unlocked, res.Region, res.Detail = "blocked", false, reg, fmt.Sprintf("unsupported region (%s)", reg)
 		return
 	}
-	if resp.StatusCode == 401 || resp.StatusCode == 200 || resp.StatusCode == 429 {
-		res.Status = "unlocked"
-		res.Unlocked = true
-		res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
+	if mobileOK && (reg == "" || reg == "TOR" || chatgptSupportCountries[reg]) {
+		res.Status, res.Unlocked, res.Region, res.Detail = "unlocked", true, reg, fmt.Sprintf("Mobile entry (%s)", reg)
 		return
 	}
-	if resp.StatusCode == 403 || resp.StatusCode == 451 {
-		res.Status = "blocked"
-		res.Detail = fmt.Sprintf("HTTP %d blocked", resp.StatusCode)
-		return
+	res.Status, res.Unlocked, res.Region, res.Detail = st, ok, reg, detail
+}
+
+func parseClaudeLoginResponse(statusCode int, location, body, loc, cfMitigated string) (status string, unlocked bool, region, detail string, checkAPI bool) {
+	if loc == "T1" {
+		region = "TOR"
+	} else if len(loc) == 2 {
+		region = loc
 	}
-	res.Status = "blocked"
-	res.Detail = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, region, "HTTP 429 rate limited", false
+	}
+	locLow := strings.ToLower(location)
+	if strings.Contains(locLow, "app-unavailable-in-region") || strings.Contains(locLow, "/unavailable") || statusCode == http.StatusUnavailableForLegalReasons {
+		if region != "" {
+			return "blocked", false, region, fmt.Sprintf("region unavailable (%s)", region), false
+		}
+		return "blocked", false, "", "region unavailable", false
+	}
+	if region != "" && region != "TOR" && !claudeSupportCountries[region] {
+		return "blocked", false, region, fmt.Sprintf("unsupported region (%s)", region), false
+	}
+	bodyLow := strings.ToLower(body)
+	isWAF := strings.EqualFold(strings.TrimSpace(cfMitigated), "challenge") || containsAnyLower(bodyLow, aiWAFKeywords)
+	if statusCode == http.StatusOK {
+		if isWAF {
+			return "error", false, region, "WAF/captcha challenge", true
+		}
+		if strings.Contains(bodyLow, "claude") &&
+			(strings.Contains(bodyLow, "sign in") || strings.Contains(bodyLow, "continue with") || strings.Contains(bodyLow, "log in") || strings.Contains(bodyLow, "anthropic")) {
+			if region != "" {
+				return "unlocked", true, region, fmt.Sprintf("Web login (%s)", region), false
+			}
+			return "unlocked", true, "", "Web login", false
+		}
+		return "error", false, region, "login entry unverified", true
+	}
+	if statusCode >= 300 && statusCode < 400 {
+		if region != "" && (region == "TOR" || claudeSupportCountries[region]) {
+			return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region), false
+		}
+		return "error", false, region, fmt.Sprintf("HTTP %d redirect", statusCode), true
+	}
+	if statusCode == http.StatusForbidden {
+		if isWAF {
+			return "error", false, region, "WAF/captcha challenge (HTTP 403)", true
+		}
+		return "blocked", false, region, fmt.Sprintf("HTTP 403 blocked (region=%s)", region), true
+	}
+	return "error", false, region, fmt.Sprintf("HTTP %d", statusCode), true
 }
 
 func probeClaude(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
-	loc := fetchTraceLoc(ctx, c, "https://claude.ai/cdn-cgi/trace")
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, false, cache)
+	loc := fetchTraceLocReq(ctx, c, "https://claude.ai/cdn-cgi/trace")
 	if loc != "" {
 		res.Region = loc
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://claude.ai/login", nil)
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	resp, err := c.Do(req)
+
+	resp, err := c.R().SetContext(ctx).Get("https://claude.ai/login")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	_ = resp.Body.Close()
-
-	location := strings.ToLower(resp.Header.Get("Location"))
-	if strings.Contains(location, "unavailable") || blockedTraceLocs[loc] || resp.StatusCode == 451 {
-		res.Status = "blocked"
-		res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
-		return
+	b, _ := readReqBodyLimit(resp, 512*1024)
+	st, ok, reg, detail, checkAPI := parseClaudeLoginResponse(
+		resp.StatusCode,
+		resp.Header.Get("Location"),
+		string(b),
+		loc,
+		resp.Header.Get("cf-mitigated"),
+	)
+	if checkAPI {
+		// Cross-check Anthropic API status so we never blindly treat HTTP 403 as unlocked.
+		if ar, aErr := c.R().SetContext(ctx).
+			SetHeader("Accept", "application/json").
+			SetHeader("anthropic-version", "2023-06-01").
+			Get("https://api.anthropic.com/v1/models"); aErr == nil {
+			closeReqBody(ar)
+			if ar.StatusCode == http.StatusForbidden || ar.StatusCode == http.StatusUnavailableForLegalReasons {
+				res.Status, res.Unlocked, res.Region, res.Detail = "blocked", false, reg, fmt.Sprintf("Web/API blocked (%d)", ar.StatusCode)
+				return
+			}
+			if ar.StatusCode == http.StatusUnauthorized && strings.Contains(strings.ToLower(detail), "waf") {
+				detail = "Web WAF challenge (API reachable)"
+			}
+		}
 	}
-	if resp.StatusCode == 200 || (resp.StatusCode >= 300 && resp.StatusCode < 400) {
-		res.Status = "unlocked"
-		res.Unlocked = true
-		res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
-		return
-	}
-	if resp.StatusCode == 403 && loc != "" && !blockedTraceLocs[loc] {
-		// Cloudflare JS challenge for supported region
-		res.Status = "unlocked"
-		res.Unlocked = true
-		res.Detail = fmt.Sprintf("HTTP 403 CF check (region=%s)", loc)
-		return
-	}
-	res.Status = "blocked"
-	res.Detail = fmt.Sprintf("HTTP %d (region=%s)", resp.StatusCode, loc)
-}
-
-func probeGemini(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
-	attachGoogleSorryGuard(c)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gemini.google.com/", nil)
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	resp, err := c.Do(req)
-	if err != nil {
-		markProbeNetworkError(res, err, ipVer)
-		return
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	_ = resp.Body.Close()
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	status, unlocked, region, detail := parseGeminiBody(resp.StatusCode, string(b))
-	res.Status = status
-	res.Unlocked = unlocked
-	res.Region = region
-	res.Detail = detail
+	res.Status, res.Unlocked, res.Region, res.Detail = st, ok, reg, detail
 }
 
 func parseGeminiBody(statusCode int, body string) (status string, unlocked bool, region, detail string) {
-	hasFlag := strings.Contains(body, "45631641,null,true")
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, "", "HTTP 429 rate limited"
+	}
+	if statusCode == http.StatusForbidden || statusCode == http.StatusUnavailableForLegalReasons {
+		return "blocked", false, "", fmt.Sprintf("HTTP %d", statusCode)
+	}
+	hasFlag := strings.Contains(body, "45631641,null,true") || strings.Contains(body, "45617354,null,true")
 	iso := ""
 	if m := reGeminiRegion.FindStringSubmatch(body); len(m) == 2 {
 		iso = strings.ToUpper(m[1])
@@ -738,22 +954,40 @@ func parseGeminiBody(statusCode int, body string) (status string, unlocked bool,
 			region = iso
 		}
 	}
-	if _, restricted := blockedISO3Regions[iso]; restricted {
-		return "blocked", false, region, fmt.Sprintf("restricted region %s", iso)
+	if region != "" {
+		if !geminiSupportCountries[region] {
+			return "blocked", false, region, fmt.Sprintf("restricted region %s", iso)
+		}
+		if statusCode == http.StatusOK {
+			return "unlocked", true, region, fmt.Sprintf("HTTP 200 (%s)", region)
+		}
 	}
 	if strings.Contains(strings.ToLower(body), "not available") && !hasFlag {
 		return "blocked", false, region, "not available in region"
 	}
-	if hasFlag || (statusCode == 200 && iso != "") {
-		if region != "" {
-			return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
-		}
-		return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
+	if hasFlag && statusCode == http.StatusOK {
+		return "unlocked", true, "", "HTTP 200"
 	}
 	if statusCode >= 400 {
 		return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
 	}
 	return "error", false, region, "region marker missing"
+}
+
+func probeGemini(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+	attachReqGoogleSorryGuard(c)
+	resp, err := c.R().SetContext(ctx).Get("https://gemini.google.com/?hl=en")
+	if err != nil {
+		markProbeNetworkError(res, err, ipVer)
+		return
+	}
+	b, err := readReqBodyLimit(resp, 2*1024*1024)
+	if err != nil {
+		res.Detail = err.Error()
+		return
+	}
+	res.Status, res.Unlocked, res.Region, res.Detail = parseGeminiBody(resp.StatusCode, string(b))
 }
 
 func parseNetflixRegion(urls ...string) string {
@@ -776,28 +1010,38 @@ func parseNetflixRegion(urls ...string) string {
 	return ""
 }
 
-func probeNetflix(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
-	doReq := func(rawURL string) (statusCode int, finalURL, xOrigURL string, err error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return 0, "", "", err
+func extractNetflixPageRegion(body string) string {
+	for _, re := range []*regexp.Regexp{
+		reNetflixRequestCountry,
+		reNetflixPreferredLocale,
+		reNetflixGeoCountry,
+		reNetflixPageCountry,
+		reNetflixDataCountry,
+	} {
+		if m := re.FindStringSubmatch(body); len(m) == 2 {
+			return strings.ToUpper(m[1])
 		}
-		req.Header.Set("User-Agent", unlockUserAgent)
-		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-		resp, err := c.Do(req)
-		if err != nil {
-			return 0, "", "", err
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
-		_ = resp.Body.Close()
-		final := rawURL
-		if resp.Request != nil && resp.Request.URL != nil {
-			final = resp.Request.URL.String()
-		}
-		return resp.StatusCode, final, resp.Header.Get("X-Originating-Url"), nil
 	}
+	return ""
+}
 
+func netflixHasLicensedTitle(body string) bool {
+	return strings.Contains(body, `property="og:video"`) ||
+		strings.Contains(body, `data-uia="episodes"`) ||
+		strings.Contains(body, "playableVideo")
+}
+
+func probeNetflix(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+	doReq := func(rawURL string) (statusCode int, finalURL, xOrigURL, body string, err error) {
+		resp, err := c.R().SetContext(ctx).Get(rawURL)
+		if err != nil {
+			return 0, "", "", "", err
+		}
+		b, _ := readReqBodyLimit(resp, 1536*1024)
+		final := reqFinalURL(resp, rawURL)
+		return resp.StatusCode, final, resp.Header.Get("X-Originating-Url"), string(b), nil
+	}
 	isUnsupportedURL := func(urls ...string) bool {
 		for _, u := range urls {
 			low := strings.ToLower(u)
@@ -808,60 +1052,103 @@ func probeNetflix(ctx context.Context, socksAddr string, ipVer int, timeout time
 		return false
 	}
 
-	code, finalURL, xOrig, err := doReq("https://www.netflix.com/title/81280792")
-	if err != nil {
-		markProbeNetworkError(res, err, ipVer)
+	titles := []string{
+		"https://www.netflix.com/title/70143836", // Breaking Bad (non-original)
+		"https://www.netflix.com/title/81280792", // Lego (non-original)
+	}
+	codes := make([]int, 0, 2)
+	ohNoCount := 0
+	for _, u := range titles {
+		code, finalURL, xOrig, body, err := doReq(u)
+		if err != nil {
+			if len(codes) == 0 {
+				markProbeNetworkError(res, err, ipVer)
+				return
+			}
+			break
+		}
+		codes = append(codes, code)
+		if code == http.StatusTooManyRequests {
+			res.Status, res.Unlocked, res.Detail = "error", false, "HTTP 429 rate limited"
+			return
+		}
+		if (code == http.StatusOK || code == http.StatusMovedPermanently || code == http.StatusFound) &&
+			!isUnsupportedURL(finalURL, xOrig) && netflixHasLicensedTitle(body) {
+			region := extractNetflixPageRegion(body)
+			if region == "" {
+				region = parseNetflixRegion(xOrig, finalURL)
+			}
+			if region == "" {
+				if _, oFinal, oXOrig, _, oErr := doReq("https://www.netflix.com/title/80018499"); oErr == nil {
+					region = parseNetflixRegion(oXOrig, oFinal)
+				}
+			}
+			res.Status = "unlocked"
+			res.Unlocked = true
+			res.Region = region
+			if region != "" {
+				res.Detail = fmt.Sprintf("Full library (HTTP %d, %s)", code, region)
+			} else {
+				res.Detail = fmt.Sprintf("Full library (HTTP %d)", code)
+			}
+			return
+		}
+		if strings.Contains(body, "Oh no!") {
+			ohNoCount++
+		}
+	}
+
+	if len(codes) == 2 && codes[0] == http.StatusForbidden && codes[1] == http.StatusForbidden {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "HTTP 403 IP banned"
 		return
 	}
-	if code == 404 {
-		// Try a second non-originals title in case the first title was delisted in this region
-		if code2, final2, xOrig2, err2 := doReq("https://www.netflix.com/title/70143836"); err2 == nil && code2 != 404 {
-			code, finalURL, xOrig = code2, final2, xOrig2
-		}
-	}
-	if code == 200 || code == 301 || code == 302 {
-		if isUnsupportedURL(finalURL, xOrig) {
-			res.Status = "blocked"
-			res.Detail = "unsupported region"
-			return
-		}
-		res.Status = "unlocked"
-		res.Unlocked = true
-		res.Region = parseNetflixRegion(xOrig, finalURL)
-		if res.Region != "" {
-			res.Detail = fmt.Sprintf("Full library (HTTP %d, %s)", code, res.Region)
-		} else {
-			res.Detail = fmt.Sprintf("Full library (HTTP %d)", code)
-		}
+	if ohNoCount >= 2 {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "proxy/unblocker detected (Oh no!)"
 		return
 	}
-	if code == 404 {
-		origCode, origFinal, origXOrig, err2 := doReq("https://www.netflix.com/title/80018499")
-		if err2 != nil {
-			markProbeNetworkError(res, err2, ipVer)
-			return
-		}
-		if (origCode == 200 || origCode == 301 || origCode == 302) && !isUnsupportedURL(origFinal, origXOrig) {
-			res.Status = "originals_only"
-			res.Unlocked = false
-			res.Region = parseNetflixRegion(origXOrig, origFinal)
-			res.Detail = "Originals only (non-originals HTTP 404)"
-			return
-		}
-		res.Status = "blocked"
-		res.Detail = fmt.Sprintf("HTTP %d/%d", code, origCode)
+	if len(codes) > 0 && codes[0] == http.StatusForbidden && len(codes) == 1 {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "HTTP 403 IP banned"
+		return
+	}
+
+	// Distinguish Originals-Only vs completely blocked using Test Patterns (80018499)
+	origCode, origFinal, origXOrig, origBody, err2 := doReq("https://www.netflix.com/title/80018499")
+	if err2 != nil {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "non-originals unavailable"
+		return
+	}
+	if origCode == http.StatusTooManyRequests {
+		res.Status, res.Unlocked, res.Detail = "error", false, "HTTP 429 rate limited"
+		return
+	}
+	if (origCode == http.StatusOK || origCode == http.StatusMovedPermanently || origCode == http.StatusFound) &&
+		!isUnsupportedURL(origFinal, origXOrig) && !strings.Contains(origBody, "Oh no!") {
+		res.Status = "originals_only"
+		res.Unlocked = false
+		res.Region = parseNetflixRegion(origXOrig, origFinal)
+		res.Detail = "Originals only (non-originals unavailable)"
 		return
 	}
 	res.Status = "blocked"
-	res.Detail = fmt.Sprintf("HTTP %d", code)
+	res.Unlocked = false
+	res.Detail = fmt.Sprintf("blocked (codes=%v, orig=%d)", codes, origCode)
 }
 
 func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool, region, detail string) {
-	if m := reYouTubeGL.FindStringSubmatch(body); len(m) == 2 {
-		region = m[1]
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, "", "HTTP 429 rate limited"
 	}
 	lower := strings.ToLower(body)
+	if strings.Contains(lower, "www.google.cn") {
+		return "blocked", false, "CN", "Redirected to google.cn (CN)"
+	}
+	if m := reYouTubeCountryCode.FindStringSubmatch(body); len(m) == 2 {
+		region = m[1]
+	} else if m := reYouTubeGL.FindStringSubmatch(body); len(m) == 2 {
+		region = m[1]
+	}
 	unavailableText := strings.Contains(lower, "youtube premium is not available in your country") ||
+		strings.Contains(lower, "premium is not available in your country") ||
 		strings.Contains(lower, "this offer is not available")
 	if unavailableText || blockedYouTubeLocs[region] {
 		if unavailableText && region == "US" {
@@ -870,180 +1157,198 @@ func parseYouTubeBody(statusCode int, body string) (status string, unlocked bool
 		}
 		return "blocked", false, region, "Premium not available in country"
 	}
-	if statusCode == 200 && region != "" {
-		return "unlocked", true, region, fmt.Sprintf("HTTP 200 (GL=%s)", region)
+	if strings.Contains(lower, "consent.youtube.com") || strings.Contains(lower, "unusual traffic") {
+		return "error", false, "", "consent/captcha page"
 	}
-	if statusCode == 200 {
-		if strings.Contains(lower, "consent.youtube.com") || strings.Contains(lower, "unusual traffic") {
-			return "error", false, "", "consent/captcha page"
+	hasOffer := reYouTubeCountryCode.MatchString(body) ||
+		strings.Contains(body, "premiumPurchaseButton") ||
+		strings.Contains(body, "manageSubscriptionButton") ||
+		strings.Contains(lower, "/month") ||
+		strings.Contains(body, "/月")
+	if statusCode == http.StatusOK && hasOffer {
+		if region != "" {
+			return "unlocked", true, region, fmt.Sprintf("HTTP 200 (%s)", region)
 		}
 		return "unlocked", true, "", "HTTP 200"
+	}
+	if statusCode == http.StatusOK {
+		return "blocked", false, region, "Premium offer marker missing"
 	}
 	return "blocked", false, region, fmt.Sprintf("HTTP %d", statusCode)
 }
 
 func probeYouTube(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
-	attachGoogleSorryGuard(c)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/premium", nil)
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Cookie", "SOCS=CAI")
-	resp, err := c.Do(req)
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+	attachReqGoogleSorryGuard(c)
+	resp, err := c.R().SetContext(ctx).
+		SetHeader("Cookie", "SOCS=CAI").
+		Get("https://www.youtube.com/premium")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	_ = resp.Body.Close()
+	b, err := readReqBodyLimit(resp, 1024*1024)
 	if err != nil {
 		res.Detail = err.Error()
 		return
 	}
-	status, unlocked, region, detail := parseYouTubeBody(resp.StatusCode, string(b))
-	res.Status = status
-	res.Unlocked = unlocked
-	res.Region = region
-	res.Detail = detail
+	res.Status, res.Unlocked, res.Region, res.Detail = parseYouTubeBody(resp.StatusCode, string(b))
 }
 
-const (
-	disneyBAMGridURL     = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql"
-	disneyBAMGridAuth    = "ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84"
-	disneyBAMGridPayload = `{"query":"mutation registerDevice($input: RegisterDeviceInput!) { registerDevice(registerDevice: $input) { grant { grantType assertion } } }","variables":{"input":{"applicationRuntime":"chrome","attributes":{"browserName":"chrome","browserVersion":"131.0.0.0","manufacturer":"apple","model":null,"operatingSystem":"macintosh","operatingSystemVersion":"10.15.7","osDeviceIds":[]},"deviceFamily":"browser","deviceLanguage":"en","deviceProfile":"macosx"}}}`
-)
-
-func parseDisneyBAMGridResponse(statusCode int, body []byte) (status string, unlocked bool, region, detail string) {
-	var parsed struct {
-		Data *struct {
-			RegisterDevice *struct {
-				Grant *struct {
-					Assertion string `json:"assertion"`
-				} `json:"grant"`
-			} `json:"registerDevice"`
-		} `json:"data"`
-		Errors []struct {
-			Message    string `json:"message"`
-			Extensions *struct {
-				Code string `json:"code"`
-			} `json:"extensions"`
-		} `json:"errors"`
-		Extensions *struct {
-			SDK *struct {
-				Session *struct {
-					InSupportedLocation *bool `json:"inSupportedLocation"`
-					Location            *struct {
-						CountryCode string `json:"countryCode"`
-					} `json:"location"`
-				} `json:"session"`
-			} `json:"sdk"`
-		} `json:"extensions"`
+func parseDisneyRefreshBody(statusCode int, body []byte) (status string, unlocked bool, region, detail string) {
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, "", "HTTP 429 rate limited"
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		if statusCode == 403 || statusCode == 451 {
-			return "blocked", false, "", fmt.Sprintf("HTTP %d blocked", statusCode)
-		}
-		return "error", false, "", fmt.Sprintf("HTTP %d invalid BAMGrid JSON", statusCode)
+	if statusCode == http.StatusForbidden || statusCode == http.StatusUnavailableForLegalReasons {
+		return "blocked", false, "", fmt.Sprintf("HTTP %d blocked", statusCode)
 	}
-
-	var sessInSupported *bool
-	if parsed.Extensions != nil && parsed.Extensions.SDK != nil && parsed.Extensions.SDK.Session != nil {
-		sess := parsed.Extensions.SDK.Session
-		sessInSupported = sess.InSupportedLocation
-		if sess.Location != nil {
-			region = strings.ToUpper(strings.TrimSpace(sess.Location.CountryCode))
-		}
+	text := string(body)
+	if m := reDisneyCountryCode.FindStringSubmatch(text); len(m) == 2 {
+		region = strings.ToUpper(m[1])
 	}
-
-	if len(parsed.Errors) > 0 {
-		errCode := ""
-		if parsed.Errors[0].Extensions != nil {
-			errCode = parsed.Errors[0].Extensions.Code
-		}
-		combined := strings.ToLower(parsed.Errors[0].Message + " " + errCode)
-		if strings.Contains(combined, "forbidden") ||
-			strings.Contains(combined, "unauthorized") ||
-			strings.Contains(combined, "unsupported") ||
-			strings.Contains(combined, "location") ||
-			strings.Contains(combined, "geo") ||
-			strings.Contains(combined, "region") ||
-			strings.Contains(combined, "blocked") {
-			codeTag := errCode
-			if codeTag == "" {
-				codeTag = "Forbidden location"
-			}
-			return "blocked", false, region, fmt.Sprintf("BAMGrid blocked (%s)", codeTag)
-		}
-	}
-
-	if sessInSupported != nil {
-		if *sessInSupported {
-			if region != "" {
-				return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
-			}
-			return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
-		}
+	supMatch := reDisneySupported.FindStringSubmatch(text)
+	if len(supMatch) < 2 || supMatch[1] != "true" {
 		if region != "" {
 			return "blocked", false, region, fmt.Sprintf("unsupported location (%s)", region)
 		}
 		return "blocked", false, "", "unsupported location"
 	}
-
-	if parsed.Data != nil && parsed.Data.RegisterDevice != nil && parsed.Data.RegisterDevice.Grant != nil && parsed.Data.RegisterDevice.Grant.Assertion != "" {
-		if region != "" {
-			return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
-		}
-		return "unlocked", true, "", fmt.Sprintf("HTTP %d", statusCode)
+	if region == "" {
+		return "error", false, "", "countryCode missing"
 	}
-
-	if statusCode == 400 || statusCode == 403 || statusCode == 451 {
-		return "blocked", false, region, fmt.Sprintf("HTTP %d blocked", statusCode)
-	}
-	return "error", false, region, fmt.Sprintf("HTTP %d unexpected response", statusCode)
+	return "unlocked", true, region, fmt.Sprintf("HTTP %d (%s)", statusCode, region)
 }
 
 func probeDisney(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, false, cache)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, disneyBAMGridURL, strings.NewReader(disneyBAMGridPayload))
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", disneyBAMGridAuth)
-	resp, err := c.Do(req)
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+
+	// Step 1: /devices -> assertion
+	r1, err := c.R().SetContext(ctx).
+		SetHeader("Authorization", "Bearer "+disneyBAMGridAuth).
+		SetHeader("Content-Type", "application/json").
+		SetBodyString(`{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}`).
+		Post("https://disney.api.edge.bamgrid.com/devices")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	_ = resp.Body.Close()
-	if err != nil {
-		res.Detail = err.Error()
+	b1, _ := readReqBodyLimit(r1, 64*1024)
+	if r1.StatusCode == http.StatusTooManyRequests {
+		res.Status, res.Unlocked, res.Detail = "error", false, "HTTP 429 rate limited (step 1)"
 		return
 	}
-	status, unlocked, region, detail := parseDisneyBAMGridResponse(resp.StatusCode, b)
-	res.Status = status
-	res.Unlocked = unlocked
-	res.Region = region
-	res.Detail = detail
+	if r1.StatusCode == http.StatusForbidden || strings.Contains(string(b1), "403 ERROR") {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "HTTP 403 blocked (step 1)"
+		return
+	}
+	var devResp struct {
+		Assertion string `json:"assertion"`
+	}
+	if err := json.Unmarshal(b1, &devResp); err != nil || devResp.Assertion == "" {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, fmt.Sprintf("no device assertion (HTTP %d)", r1.StatusCode)
+		return
+	}
+
+	// Step 2: /token -> refresh_token
+	form := url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"latitude":           {"0"},
+		"longitude":          {"0"},
+		"platform":           {"browser"},
+		"subject_token":      {devResp.Assertion},
+		"subject_token_type": {"urn:bamtech:params:oauth:token-type:device"},
+	}
+	r2, err := c.R().SetContext(ctx).
+		SetHeader("Authorization", disneyBAMGridAuth).
+		SetFormDataFromValues(form).
+		Post("https://disney.api.edge.bamgrid.com/token")
+	if err != nil {
+		markProbeNetworkError(res, err, ipVer)
+		return
+	}
+	b2, _ := readReqBodyLimit(r2, 64*1024)
+	if r2.StatusCode == http.StatusTooManyRequests {
+		res.Status, res.Unlocked, res.Detail = "error", false, "HTTP 429 rate limited (step 2)"
+		return
+	}
+	if r2.StatusCode == http.StatusForbidden || r2.StatusCode == http.StatusBadRequest || strings.Contains(strings.ToLower(string(b2)), "forbidden-location") {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "forbidden-location (step 2)"
+		return
+	}
+	var tokResp struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(b2, &tokResp); err != nil || tokResp.RefreshToken == "" {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, fmt.Sprintf("no refresh_token (HTTP %d)", r2.StatusCode)
+		return
+	}
+
+	// Step 3: Check disneyplus.com redirect (reject preview / unavailable pages)
+	r3, err := c.R().SetContext(ctx).Get("https://www.disneyplus.com")
+	if err != nil {
+		markProbeNetworkError(res, err, ipVer)
+		return
+	}
+	_, _ = readReqBodyLimit(r3, 64*1024)
+	if r3.StatusCode == http.StatusTooManyRequests {
+		res.Status, res.Unlocked, res.Detail = "error", false, "HTTP 429 rate limited (step 3)"
+		return
+	}
+	final3 := strings.ToLower(reqFinalURL(r3, "https://www.disneyplus.com"))
+	if strings.Contains(final3, "preview") || strings.Contains(final3, "unavailable") {
+		res.Status, res.Unlocked, res.Detail = "blocked", false, "preview/unavailable redirect (step 3)"
+		return
+	}
+
+	// Step 4: GraphQL refreshToken -> require inSupportedLocation=true & countryCode
+	payload4 := fmt.Sprintf(`{"query":"mutation refreshToken($input: RefreshTokenInput!) { refreshToken(refreshToken: $input) { activeSession { sessionId } } }","variables":{"input":{"refreshToken":"%s"}}}`, tokResp.RefreshToken)
+	r4, err := c.R().SetContext(ctx).
+		SetHeader("Authorization", disneyBAMGridAuth).
+		SetHeader("Content-Type", "application/json").
+		SetBodyString(payload4).
+		Post(disneyBAMGridURL)
+	if err != nil {
+		markProbeNetworkError(res, err, ipVer)
+		return
+	}
+	b4, _ := readReqBodyLimit(r4, 128*1024)
+	res.Status, res.Unlocked, res.Region, res.Detail = parseDisneyRefreshBody(r4.StatusCode, b4)
+}
+
+func extractTikTokRegionStrict(body string) string {
+	if m := reTikTokUniversalData.FindStringSubmatch(body); len(m) == 2 {
+		var bootstrap struct {
+			Scope struct {
+				AppContext struct {
+					Region string `json:"region"`
+				} `json:"webapp.app-context"`
+			} `json:"__DEFAULT_SCOPE__"`
+		}
+		if json.Unmarshal([]byte(m[1]), &bootstrap) == nil {
+			r := strings.ToUpper(strings.TrimSpace(bootstrap.Scope.AppContext.Region))
+			if len(r) == 2 {
+				return r
+			}
+		}
+	}
+	if m := reTikTokAppContextRegion.FindStringSubmatch(body); len(m) == 2 {
+		return strings.ToUpper(m[1])
+	}
+	return ""
 }
 
 func parseTikTokBody(statusCode int, body string) (status string, unlocked bool, region, detail string) {
-	if m := reTikTokAppContextRegion.FindStringSubmatch(body); len(m) == 2 {
-		region = strings.ToUpper(m[1])
-	} else if m := reTikTokRegion.FindStringSubmatch(body); len(m) == 2 {
-		region = strings.ToUpper(m[1])
+	if statusCode == http.StatusTooManyRequests {
+		return "error", false, "", "HTTP 429 rate limited"
+	}
+	if statusCode == http.StatusForbidden || statusCode == http.StatusUnavailableForLegalReasons {
+		return "blocked", false, "", fmt.Sprintf("HTTP %d blocked", statusCode)
 	}
 	lower := strings.ToLower(body)
-	if statusCode == 403 || statusCode == 451 {
-		return "blocked", false, region, fmt.Sprintf("HTTP %d blocked", statusCode)
+	if strings.Contains(lower, "https://www.tiktok.com/hk/notfound") {
+		return "blocked", false, "HK", "HK notfound"
 	}
+	region = extractTikTokRegionStrict(body)
 	if blockedTikTokLocs[region] ||
 		strings.Contains(lower, "tiktok isn't available") ||
 		strings.Contains(lower, "not available in your country") ||
@@ -1053,7 +1358,7 @@ func parseTikTokBody(statusCode int, body string) (status string, unlocked bool,
 		}
 		return "blocked", false, "", "restricted region"
 	}
-	if statusCode == 200 && region != "" {
+	if statusCode == http.StatusOK && region != "" {
 		return "unlocked", true, region, fmt.Sprintf("HTTP 200 (region=%s)", region)
 	}
 	if strings.Contains(lower, "slardarwaf") || strings.Contains(lower, "verify_") || strings.Contains(lower, "captcha") {
@@ -1066,31 +1371,20 @@ func parseTikTokBody(statusCode int, body string) (status string, unlocked bool,
 }
 
 func probeTikTok(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
-	c := newStackUnlockHTTPClient(socksAddr, ipVer, timeout, true, cache)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.tiktok.com/explore", nil)
-	if err != nil {
-		res.Detail = err.Error()
-		return
-	}
-	req.Header.Set("User-Agent", unlockUserAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	resp, err := c.Do(req)
+	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, true, cache)
+	resp, err := c.R().SetContext(ctx).
+		SetHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").
+		Get("https://www.tiktok.com/explore")
 	if err != nil {
 		markProbeNetworkError(res, err, ipVer)
 		return
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	_ = resp.Body.Close()
+	b, err := readReqBodyLimit(resp, 1024*1024)
 	if err != nil {
 		res.Detail = err.Error()
 		return
 	}
-	status, unlocked, region, detail := parseTikTokBody(resp.StatusCode, string(b))
-	res.Status = status
-	res.Unlocked = unlocked
-	res.Region = region
-	res.Detail = detail
+	res.Status, res.Unlocked, res.Region, res.Detail = parseTikTokBody(resp.StatusCode, string(b))
 }
 
 func rateLimitReasonForStack(st StackUnlockResult) string {
@@ -1101,9 +1395,9 @@ func rateLimitReasonForStack(st StackUnlockResult) string {
 	switch {
 	case strings.Contains(low, "google.com/sorry") || strings.Contains(low, "consent/captcha"):
 		return "Google 验证码/频控限流"
-	case strings.Contains(low, "waf/captcha") || strings.Contains(low, "slardarwaf"):
-		return "TikTok WAF 频控限流"
-	case strings.Contains(low, "429") || strings.Contains(low, "too many requests"):
+	case strings.Contains(low, "waf/captcha") || strings.Contains(low, "slardarwaf") || strings.Contains(low, "waf challenge"):
+		return "目标站 WAF/验证码限流"
+	case strings.Contains(low, "429") || strings.Contains(low, "too many requests") || strings.Contains(low, "rate limit"):
 		return "目标站 429 频控限流"
 	default:
 		return ""
@@ -1111,7 +1405,7 @@ func rateLimitReasonForStack(st StackUnlockResult) string {
 }
 
 // detectUnlockRateLimit inspects stack probe errors along the active stack_policy
-// for target anti-abuse challenges (e.g. Google sorry/captcha, TikTok SlardarWAF, HTTP 429)
+// for target anti-abuse challenges (e.g. Google sorry/captcha, WAF challenges, HTTP 429)
 // so ignored stacks (like shared WARP IPv4 under ipv6 policy) never trigger false backoff.
 func detectUnlockRateLimit(services []ServiceUnlockResult, stackPolicy string) string {
 	for _, s := range services {

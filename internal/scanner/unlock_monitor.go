@@ -582,6 +582,17 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 				m.refreshDualStackExit(ctx)
 				m.syncDBSlotStatuses()
 				msg := fmt.Sprintf("Tier-1 切换至实时槽位 %s (%s) 通过解锁检测", sl.Tag, newLabel)
+				if snap.Warp.HostEgressEnabled && sysnet.HostEgressEngine() == "kernel_wg" {
+					hostRes := CheckUnlockServices(ctx, HostEgressProbeTarget, reqIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
+					okHost, hostFailed := EvaluateUnlockRequirement(hostRes, umCfg)
+					res = hostRes
+					if !okHost {
+						msg = fmt.Sprintf("Tier-1 已切换槽位 %s (%s)，但 warp0 复核未通过 [%s]", sl.Tag, newLabel, strings.Join(hostFailed, ","))
+						m.bus.Warnf("unlock", "%s", msg)
+						return finish(false, msg, res)
+					}
+					msg = fmt.Sprintf("Tier-1 切换至实时槽位 %s (%s) 并通过 warp0 复核", sl.Tag, newLabel)
+				}
 				m.bus.Infof("unlock", "%s", msg)
 				return finish(true, msg, res)
 			}
@@ -652,6 +663,17 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 				if _, actErr := m.ActivateEndpoint(ctx, cand, "Unlock monitor endpoint rotation"); actErr == nil {
 					go m.ReconcilePoolSlots(context.Background())
 					msg := fmt.Sprintf("Tier-2 切换至新 Endpoint %s:%d (%s/%s) 通过解锁检测", cand.IP, cand.Port, cand.Transport, cand.Colo)
+					if snap.Warp.HostEgressEnabled && sysnet.HostEgressEngine() == "kernel_wg" {
+						hostRes := CheckUnlockServices(ctx, HostEgressProbeTarget, reqIDs, snap.Warp.EgressIPMode, umCfg.StackPolicy, timeout)
+						okHost, hostFailed := EvaluateUnlockRequirement(hostRes, umCfg)
+						res = hostRes
+						if !okHost {
+							msg = fmt.Sprintf("Tier-2 已切换新 Endpoint %s:%d，但 warp0 复核未通过 [%s]", cand.IP, cand.Port, strings.Join(hostFailed, ","))
+							m.bus.Warnf("unlock", "%s", msg)
+							return finish(false, msg, res)
+						}
+						msg = fmt.Sprintf("Tier-2 切换至新 Endpoint %s:%d (%s/%s) 并通过 warp0 复核", cand.IP, cand.Port, cand.Transport, cand.Colo)
+					}
 					m.bus.Infof("unlock", "%s", msg)
 					return finish(true, msg, res)
 				}

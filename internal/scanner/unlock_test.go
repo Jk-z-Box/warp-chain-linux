@@ -32,6 +32,54 @@ func TestUnlockParsers(t *testing.T) {
 	if !ok5 || st5 != "unlocked" || reg5 != "" {
 		t.Fatalf("expected Gemini flag without ISO to leave region empty, got status=%s ok=%v reg=%q", st5, ok5, reg5)
 	}
+	st6, ok6, reg6, _ := parseGeminiBody(200, `[45617354,null,true]`)
+	if !ok6 || st6 != "unlocked" || reg6 != "" {
+		t.Fatalf("expected Gemini alt flag 45617354 unlocked, got status=%s ok=%v reg=%q", st6, ok6, reg6)
+	}
+	st7, ok7, _, _ := parseGeminiBody(200, `window.WIZ = [2,1,200,"ZZZ"];`)
+	if ok7 || st7 != "blocked" {
+		t.Fatalf("expected Gemini unlisted region ZZZ blocked, got status=%s ok=%v", st7, ok7)
+	}
+
+	// ChatGPT
+	cgOK, cgOKBool, cgReg, _, cgFB := parseChatGPTWebBody(200, `<html><head><title>ChatGPT</title></head><body>ok</body></html>`, "US")
+	if !cgOKBool || cgOK != "unlocked" || cgReg != "US" || cgFB {
+		t.Fatalf("expected ChatGPT Web US unlocked, got %s %v %q fb=%v", cgOK, cgOKBool, cgReg, cgFB)
+	}
+	cgVPN, cgVPNBool, _, _, cgVPNFB := parseChatGPTWebBody(200, `<html>You appear to be using a VPN</html>`, "US")
+	if cgVPNBool || cgVPN != "blocked" || cgVPNFB {
+		t.Fatalf("expected ChatGPT VPN blocked without fallback, got %s %v fb=%v", cgVPN, cgVPNBool, cgVPNFB)
+	}
+	cg429, cg429Bool, _, _, _ := parseChatGPTWebBody(429, `Too Many Requests`, "US")
+	if cg429Bool || cg429 != "error" {
+		t.Fatalf("expected ChatGPT 429 error (not unlocked), got %s %v", cg429, cg429Bool)
+	}
+	cgWAF, cgWAFBool, _, _, cgWAFFB := parseChatGPTWebBody(403, `Just a moment...`, "US")
+	if cgWAFBool || cgWAF != "error" || !cgWAFFB {
+		t.Fatalf("expected ChatGPT WAF 403 error with fallback, got %s %v fb=%v", cgWAF, cgWAFBool, cgWAFFB)
+	}
+	cgCN, cgCNBool, _, _, _ := parseChatGPTWebBody(200, `<title>ChatGPT</title>`, "CN")
+	if cgCNBool || cgCN != "blocked" {
+		t.Fatalf("expected ChatGPT CN blocked, got %s %v", cgCN, cgCNBool)
+	}
+
+	// Claude
+	clOK, clOKBool, clReg, _, clAPI := parseClaudeLoginResponse(200, "", `<html>Sign in or create an account - Claude</html>`, "SG", "")
+	if !clOKBool || clOK != "unlocked" || clReg != "SG" || clAPI {
+		t.Fatalf("expected Claude Web login SG unlocked, got %s %v %q api=%v", clOK, clOKBool, clReg, clAPI)
+	}
+	clRedir, clRedirBool, _, _, _ := parseClaudeLoginResponse(302, "https://claude.com/app-unavailable-in-region", "", "CN", "")
+	if clRedirBool || clRedir != "blocked" {
+		t.Fatalf("expected Claude region unavailable redirect blocked, got %s %v", clRedir, clRedirBool)
+	}
+	clWAF, clWAFBool, _, _, clWAFAPI := parseClaudeLoginResponse(403, "", `Just a moment`, "SG", "challenge")
+	if clWAFBool || clWAF != "error" || !clWAFAPI {
+		t.Fatalf("expected Claude 403 CF challenge NOT unlocked (error+API check), got %s %v api=%v", clWAF, clWAFBool, clWAFAPI)
+	}
+	clHK, clHKBool, _, _, _ := parseClaudeLoginResponse(200, "", `Sign in to Claude`, "HK", "")
+	if clHKBool || clHK != "blocked" {
+		t.Fatalf("expected Claude HK unsupported blocked, got %s %v", clHK, clHKBool)
+	}
 
 	// Netflix
 	if r := parseNetflixRegion("http://www.netflix.com/title/81280792", "https://www.netflix.com/sg/title/81280792"); r != "SG" {
@@ -46,15 +94,28 @@ func TestUnlockParsers(t *testing.T) {
 	if r := parseNetflixRegion(""); r != "" {
 		t.Fatalf("expected empty netflix region when URL is empty, got %q", r)
 	}
+	if !netflixHasLicensedTitle(`<meta property="og:video" content="x">`) {
+		t.Fatal("expected og:video to satisfy netflixHasLicensedTitle")
+	}
+	if netflixHasLicensedTitle(`<html><body>Oh no! Something went wrong</body></html>`) {
+		t.Fatal("expected Oh no! page to fail netflixHasLicensedTitle")
+	}
+	if r := extractNetflixPageRegion(`{"requestCountry":{"id":"SG"}}`); r != "SG" {
+		t.Fatalf("expected extractNetflixPageRegion SG, got %q", r)
+	}
 
 	// YouTube
-	ytSt, ytOK, ytReg, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"JP"}`)
+	ytSt, ytOK, ytReg, _ := parseYouTubeBody(200, `{"countryCode":"JP"}`)
 	if !ytOK || ytSt != "unlocked" || ytReg != "JP" {
 		t.Fatalf("expected YT JP unlocked, got %s %v %s", ytSt, ytOK, ytReg)
 	}
-	ytHK, ytHKOK, ytHKReg, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"HK"}`)
-	if !ytHKOK || ytHK != "unlocked" || ytHKReg != "HK" {
-		t.Fatalf("expected YT HK unlocked, got %s %v %s", ytHK, ytHKOK, ytHKReg)
+	ytBtn, ytBtnOK, ytBtnReg, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"HK"} <button>premiumPurchaseButton</button>`)
+	if !ytBtnOK || ytBtn != "unlocked" || ytBtnReg != "HK" {
+		t.Fatalf("expected YT HK unlocked with purchase button, got %s %v %s", ytBtn, ytBtnOK, ytBtnReg)
+	}
+	ytCN, ytCNOK, ytCNReg, _ := parseYouTubeBody(200, `<html><a href="https://www.google.cn">cn</a></html>`)
+	if ytCNOK || ytCN != "blocked" || ytCNReg != "CN" {
+		t.Fatalf("expected YT google.cn blocked CN, got %s %v %q", ytCN, ytCNOK, ytCNReg)
 	}
 	ytSt2, ytOK2, ytReg2, _ := parseYouTubeBody(200, `{"INNERTUBE_CONTEXT_GL":"US"} YouTube Premium is not available in your country`)
 	if ytOK2 || ytSt2 != "blocked" || ytReg2 != "" {
@@ -64,33 +125,45 @@ func TestUnlockParsers(t *testing.T) {
 	if ytRUOK || ytRU != "blocked" || ytRUReg != "RU" {
 		t.Fatalf("expected YT RU blocked preserving RU, got %s %v reg=%q", ytRU, ytRUOK, ytRUReg)
 	}
-	ytNoGL, ytNoGLOK, ytNoGLReg, _ := parseYouTubeBody(200, `<html>ok</html>`)
-	if !ytNoGLOK || ytNoGL != "unlocked" || ytNoGLReg != "" {
-		t.Fatalf("expected YT HTTP 200 without GL to keep region empty, got %s %v reg=%q", ytNoGL, ytNoGLOK, ytNoGLReg)
+	ytNoOffer, ytNoOfferOK, _, _ := parseYouTubeBody(200, `<html>ok</html>`)
+	if ytNoOfferOK || ytNoOffer != "blocked" {
+		t.Fatalf("expected YT bare HTTP 200 without offer marker blocked, got %s %v", ytNoOffer, ytNoOfferOK)
 	}
 
-	// Disney+ BAMGrid
-	dSt, dOK, dReg, _ := parseDisneyBAMGridResponse(200, []byte(`{"data":{"registerDevice":{"grant":{"assertion":"abc"}}},"extensions":{"sdk":{"session":{"inSupportedLocation":true,"location":{"countryCode":"SG"}}}}}`))
+	// Disney+ GraphQL refreshToken (Step 4)
+	dSt, dOK, dReg, _ := parseDisneyRefreshBody(200, []byte(`{"data":{"refreshToken":{"activeSession":{"sessionId":"1"}}},"extensions":{"sdk":{"session":{"inSupportedLocation":true,"location":{"countryCode":"SG"}}}}}`))
 	if !dOK || dSt != "unlocked" || dReg != "SG" {
 		t.Fatalf("expected Disney SG unlocked, got %s %v %q", dSt, dOK, dReg)
 	}
-	dSt2, dOK2, dReg2, _ := parseDisneyBAMGridResponse(200, []byte(`{"data":null,"errors":[{"message":"Forbidden location","extensions":{"code":"token.service.unauthorized.client"}}],"extensions":{"sdk":{"session":null}}}`))
-	if dOK2 || dSt2 != "blocked" || dReg2 != "" {
-		t.Fatalf("expected Disney Forbidden location blocked, got %s %v %q", dSt2, dOK2, dReg2)
+	dSt2, dOK2, dReg2, _ := parseDisneyRefreshBody(200, []byte(`{"extensions":{"sdk":{"session":{"inSupportedLocation":false,"location":{"countryCode":"RU"}}}}}`))
+	if dOK2 || dSt2 != "blocked" || dReg2 != "RU" {
+		t.Fatalf("expected Disney RU unsupported blocked, got %s %v %q", dSt2, dOK2, dReg2)
 	}
-	dSt3, dOK3, dReg3, _ := parseDisneyBAMGridResponse(200, []byte(`{"extensions":{"sdk":{"session":{"inSupportedLocation":false,"location":{"countryCode":"RU"}}}}}`))
-	if dOK3 || dSt3 != "blocked" || dReg3 != "RU" {
-		t.Fatalf("expected Disney RU unsupported blocked, got %s %v %q", dSt3, dOK3, dReg3)
+	dSt3, dOK3, _, _ := parseDisneyRefreshBody(200, []byte(`{"extensions":{"sdk":{"session":{"inSupportedLocation":true}}}}`))
+	if dOK3 || dSt3 != "error" {
+		t.Fatalf("expected Disney missing countryCode error, got %s %v", dSt3, dOK3)
+	}
+	dSt4, dOK4, _, _ := parseDisneyRefreshBody(429, []byte(`rate limited`))
+	if dOK4 || dSt4 != "error" {
+		t.Fatalf("expected Disney 429 error, got %s %v", dSt4, dOK4)
 	}
 
-	// TikTok
-	ttSG, ttSGOK, ttSGReg, _ := parseTikTokBody(200, `{"__DEFAULT_SCOPE__":{"webapp.app-context":{"language":"en","region":"SG","appId":1180}}}`)
+	// TikTok (strict bootstrap JSON)
+	ttSG, ttSGOK, ttSGReg, _ := parseTikTokBody(200, `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.app-context":{"language":"en","region":"SG","appId":1180}}}</script>`)
 	if !ttSGOK || ttSG != "unlocked" || ttSGReg != "SG" {
 		t.Fatalf("expected TikTok SG unlocked, got %s %v %q", ttSG, ttSGOK, ttSGReg)
 	}
 	ttNL, ttNLOK, ttNLReg, _ := parseTikTokBody(200, `{"__DEFAULT_SCOPE__":{"webapp.app-context":{"language":"en","region":"NL","appId":1233}}}`)
 	if !ttNLOK || ttNL != "unlocked" || ttNLReg != "NL" {
 		t.Fatalf("expected TikTok NL unlocked, got %s %v %q", ttNL, ttNLOK, ttNLReg)
+	}
+	ttLoose, ttLooseOK, _, _ := parseTikTokBody(200, `<html><script>var x={"region":"US"};</script></html>`)
+	if ttLooseOK || ttLoose != "error" {
+		t.Fatalf("expected unrelated TikTok region marker to be rejected, got %s %v", ttLoose, ttLooseOK)
+	}
+	ttHKNF, ttHKNFOK, ttHKNFReg, _ := parseTikTokBody(200, `window.location="https://www.tiktok.com/hk/notfound"`)
+	if ttHKNFOK || ttHKNF != "blocked" || ttHKNFReg != "HK" {
+		t.Fatalf("expected TikTok hk/notfound blocked HK, got %s %v %q", ttHKNF, ttHKNFOK, ttHKNFReg)
 	}
 	for _, blockedReg := range []string{"HK", "CN", "IN"} {
 		bSt, bOK, bReg, _ := parseTikTokBody(200, `{"webapp.app-context":{"region":"`+blockedReg+`"}}`)
@@ -419,10 +492,10 @@ func TestSlotUnlockGateAndBackoff(t *testing.T) {
 }
 
 func TestHostEgressProbeTargetAndStickyExclusion(t *testing.T) {
-	// Verify HostEgressProbeTarget builds an HTTP client without error
-	c := newStackUnlockHTTPClient(HostEgressProbeTarget, 4, 3*time.Second, true, newDoHResolverCache(HostEgressProbeTarget, "dual"))
-	if c == nil || c.Transport == nil {
-		t.Fatal("expected non-nil HTTP client for HostEgressProbeTarget")
+	// Verify HostEgressProbeTarget builds a req/v3 Chrome-impersonating client without error
+	c := newStackUnlockReqClient(HostEgressProbeTarget, 4, 3*time.Second, true, newDoHResolverCache(HostEgressProbeTarget, "dual"))
+	if c == nil {
+		t.Fatal("expected non-nil req client for HostEgressProbeTarget")
 	}
 
 	// Verify activeUnlockProbeTarget falls back to SOCKS5 when host egress is off
