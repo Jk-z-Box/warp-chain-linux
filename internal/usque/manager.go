@@ -192,30 +192,33 @@ func (m *Manager) Register(ctx context.Context, jwt, deviceName string) (*Accoun
 // ForceRegister enrolls a fresh free Cloudflare WARP MASQUE device account,
 // backing up any existing account file and restoring it if registration fails.
 func (m *Manager) ForceRegister(ctx context.Context) (*AccountConfig, error) {
+	acc, _, err := m.ForceRegisterWithBackup(ctx)
+	return acc, err
+}
+
+// ForceRegisterWithBackup enrolls a fresh free WARP MASQUE device account and returns a
+// restore closure so callers can pre-verify connectivity before committing the new account.
+func (m *Manager) ForceRegisterWithBackup(ctx context.Context) (*AccountConfig, func(), error) {
 	snap := m.cfg.Snapshot()
 	accPath := snap.Paths.UsqueAccount
-	bakPath := accPath + ".bak"
+	var orig []byte
 	hadBak := false
-	if orig, err := os.ReadFile(accPath); err == nil && len(orig) > 0 {
-		if wErr := os.WriteFile(bakPath, orig, 0600); wErr == nil {
-			hadBak = true
-		}
+	if b, err := os.ReadFile(accPath); err == nil && len(b) > 0 {
+		orig = b
+		hadBak = true
 		_ = os.Remove(accPath)
+	}
+	restore := func() {
+		if hadBak {
+			_ = os.WriteFile(accPath, orig, 0600)
+		}
 	}
 	acc, err := m.Register(ctx, "", "")
 	if err != nil {
-		if hadBak {
-			if b, rErr := os.ReadFile(bakPath); rErr == nil {
-				_ = os.WriteFile(accPath, b, 0600)
-			}
-			_ = os.Remove(bakPath)
-		}
-		return nil, err
+		restore()
+		return nil, func() {}, err
 	}
-	if hadBak {
-		_ = os.Remove(bakPath)
-	}
-	return acc, nil
+	return acc, restore, nil
 }
 
 func (m *Manager) Slots() []SlotInfo {
@@ -780,28 +783,89 @@ func (m *Manager) ActivateEndpoint(
 }
 
 // RestartAllLiveSlots stops and restarts all currently running pool slots with updated egress/MTU config.
+// Prefer RestartAllLiveSlotsRolling when zero-downtime primary handover is needed.
 func (m *Manager) RestartAllLiveSlots(ctx context.Context) error {
+	return m.RestartAllLiveSlotsRolling(ctx, nil, nil)
+}
+
+// RestartAllLiveSlotsRolling performs a zero-downtime rolling restart across all live pool slots:
+// 1) Restart standby slots first while the current primary keeps serving traffic.
+// 2) Switch primary in 0ms to the first restarted standby passing probeFn.
+// 3) Finally restart the old primary slot as a pool standby.
+func (m *Manager) RestartAllLiveSlotsRolling(
+	ctx context.Context,
+	probeFn func(ctx context.Context, socksAddr string) error,
+	switchFn func(ctx context.Context, slotTag string) error,
+) error {
 	type snapshotSlot struct {
 		idx  int
 		ep   store.Endpoint
 		role string
 	}
 	m.mu.Lock()
-	var list []snapshotSlot
+	var standbys []snapshotSlot
+	var primaryItem *snapshotSlot
 	for i := 1; i <= MaxPoolSlots; i++ {
 		sl := m.slots[i]
 		if sl.info.State == SlotReady && sl.info.Endpoint != nil {
-			list = append(list, snapshotSlot{idx: i, ep: *sl.info.Endpoint, role: sl.info.Role})
+			item := snapshotSlot{idx: i, ep: *sl.info.Endpoint, role: sl.info.Role}
+			if sl.info.Role == "primary" {
+				cp := item
+				primaryItem = &cp
+			} else {
+				standbys = append(standbys, item)
+			}
 		}
 	}
 	m.mu.Unlock()
 
-	for _, item := range list {
+	var readyCandidate *SlotInfo
+	for _, item := range standbys {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := m.StartSlot(ctx, item.idx, item.ep, item.role); err != nil {
-			m.bus.Warnf("usque", "Failed restarting slot %d (%s:%d): %v", item.idx, item.ep.IP, item.ep.Port, err)
+		info, err := m.StartSlot(ctx, item.idx, item.ep, "pool")
+		if err != nil {
+			m.bus.Warnf("usque", "Failed restarting standby slot %d (%s:%d): %v", item.idx, item.ep.IP, item.ep.Port, err)
+			continue
+		}
+		if readyCandidate == nil && info != nil {
+			if probeFn == nil {
+				cp := *info
+				readyCandidate = &cp
+			} else if pErr := probeFn(ctx, fmt.Sprintf("127.0.0.1:%d", info.Port)); pErr == nil {
+				cp := *info
+				readyCandidate = &cp
+			} else {
+				m.bus.Warnf("usque", "Restarted standby slot %d failed probe: %v", item.idx, pErr)
+			}
+		}
+	}
+
+	switched := false
+	if primaryItem != nil && readyCandidate != nil {
+		if _, err := m.SwitchPrimarySlot(ctx, readyCandidate.Index, switchFn); err == nil {
+			switched = true
+		} else {
+			m.bus.Warnf("usque", "Rolling restart primary handover to %s failed: %v", readyCandidate.Tag, err)
+		}
+	}
+
+	if primaryItem != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		newRole := "primary"
+		if switched {
+			newRole = "pool"
+		}
+		info, err := m.StartSlot(ctx, primaryItem.idx, primaryItem.ep, newRole)
+		if err != nil {
+			m.bus.Warnf("usque", "Failed restarting previous primary slot %d (%s:%d): %v", primaryItem.idx, primaryItem.ep.IP, primaryItem.ep.Port, err)
+			return err
+		}
+		if !switched && switchFn != nil && info != nil {
+			_ = switchFn(ctx, info.Tag)
 		}
 	}
 	return nil

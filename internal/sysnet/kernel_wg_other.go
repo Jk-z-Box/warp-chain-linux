@@ -24,8 +24,24 @@ func ApplyKernelWGHostEgress(_ context.Context, _ KernelWGConfig) error {
 	return nil
 }
 
+func KernelWGLatestHandshakeUnix() (int64, bool) {
+	return 0, false
+}
+
 func KernelWGLatestHandshakeAge() (time.Duration, bool) {
 	return 0, false
+}
+
+func WaitKernelWGHandshake(_ context.Context, _ int64, _ string, _ time.Duration) bool {
+	return false
+}
+
+func ResetKernelWGListenPort(_ string) error {
+	return nil
+}
+
+func SwapKernelWGInPlace(_ context.Context, _ KernelWGConfig) error {
+	return nil
 }
 
 func UpdateKernelWGEndpoint(_, _ string, _ int, _ string) error {

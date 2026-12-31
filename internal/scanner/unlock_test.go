@@ -72,9 +72,34 @@ func TestUnlockParsers(t *testing.T) {
 	if clRedirBool || clRedir != "blocked" {
 		t.Fatalf("expected Claude region unavailable redirect blocked, got %s %v", clRedir, clRedirBool)
 	}
-	clWAF, clWAFBool, _, _, clWAFAPI := parseClaudeLoginResponse(403, "", `Just a moment`, "SG", "challenge")
+	clWAF, clWAFBool, clWAFReg, clWAFDetail, clWAFAPI := parseClaudeLoginResponse(403, "", `Just a moment`, "SG", "challenge")
 	if clWAFBool || clWAF != "error" || !clWAFAPI {
 		t.Fatalf("expected Claude 403 CF challenge NOT unlocked (error+API check), got %s %v api=%v", clWAF, clWAFBool, clWAFAPI)
+	}
+	// API 401 + supported region -> unlocked (no false WAF backoff)
+	apiSt, apiOK, apiReg, apiDetail := resolveClaudeAPIResult(clWAF, clWAFBool, clWAFReg, clWAFDetail, 401)
+	if !apiOK || apiSt != "unlocked" || apiReg != "SG" || apiDetail != "API verified (SG)" {
+		t.Fatalf("expected Claude WAF + API 401 SG unlocked, got %s %v %q %q", apiSt, apiOK, apiReg, apiDetail)
+	}
+	if rl := detectUnlockRateLimit([]ServiceUnlockResult{{ID: "claude", Unlocked: true, IPv6: StackUnlockResult{Status: apiSt, Unlocked: apiOK, Region: apiReg, Detail: apiDetail}}}, "ipv6"); rl != "" {
+		t.Fatalf("expected API-verified Claude not to trigger rate limit backoff, got %q", rl)
+	}
+	// API 401 + unsupported region -> blocked
+	bSt, bOK, _, _ := resolveClaudeAPIResult("error", false, "HK", "WAF/captcha challenge (HTTP 403)", 401)
+	if bOK || bSt != "blocked" {
+		t.Fatalf("expected Claude API 401 HK blocked, got %s %v", bSt, bOK)
+	}
+	// API 403/451 + supported region -> blocked
+	for _, code := range []int{403, 451} {
+		fSt, fOK, _, _ := resolveClaudeAPIResult("error", false, "US", "WAF/captcha challenge (HTTP 403)", code)
+		if fOK || fSt != "blocked" {
+			t.Fatalf("expected Claude API %d US blocked, got %s %v", code, fSt, fOK)
+		}
+	}
+	// API 429 -> error
+	rSt, rOK, _, _ := resolveClaudeAPIResult("error", false, "US", "WAF/captcha challenge (HTTP 403)", 429)
+	if rOK || rSt != "error" {
+		t.Fatalf("expected Claude API 429 error, got %s %v", rSt, rOK)
 	}
 	clHK, clHKBool, _, _, _ := parseClaudeLoginResponse(200, "", `Sign in to Claude`, "HK", "")
 	if clHKBool || clHK != "blocked" {
@@ -542,5 +567,50 @@ func TestHostEgressProbeTargetAndStickyExclusion(t *testing.T) {
 	picked := m2.pickBestWGEndpointExcluding(cfg, endpointKey(ep1))
 	if picked == nil || endpointKey(*picked) != endpointKey(ep2) {
 		t.Fatalf("expected ep2 when excluding ep1, got %+v", picked)
+	}
+}
+
+func TestTier12BackoffAndSubnetPrefix(t *testing.T) {
+	if d := tier12BackoffDuration(0); d != 0 {
+		t.Fatalf("expected 0s for streak 0, got %s", d)
+	}
+	if d := tier12BackoffDuration(1); d != 60*time.Second {
+		t.Fatalf("expected 60s for streak 1, got %s", d)
+	}
+	if d := tier12BackoffDuration(2); d != 180*time.Second {
+		t.Fatalf("expected 180s for streak 2, got %s", d)
+	}
+	if d := tier12BackoffDuration(5); d != 300*time.Second {
+		t.Fatalf("expected 300s cap for streak >=3, got %s", d)
+	}
+
+	v4a := endpointSubnetPrefix(store.Endpoint{IP: "188.114.98.70"})
+	v4b := endpointSubnetPrefix(store.Endpoint{IP: "188.114.98.246"})
+	v4c := endpointSubnetPrefix(store.Endpoint{IP: "188.114.99.85"})
+	if v4a != "188.114.98.0/24" || v4a != v4b || v4a == v4c {
+		t.Fatalf("unexpected v4 subnet prefixes: a=%q b=%q c=%q", v4a, v4b, v4c)
+	}
+
+	v6a := endpointSubnetPrefix(store.Endpoint{IP: "2606:4700:d0:0:9b34:d1de:d929:79dc"})
+	v6b := endpointSubnetPrefix(store.Endpoint{IP: "2606:4700:d0:1111::1"})
+	v6c := endpointSubnetPrefix(store.Endpoint{IP: "2606:4700:d1::1"})
+	if v6a != "2606:4700:d0::/48" || v6a != v6b || v6a == v6c {
+		t.Fatalf("unexpected v6 subnet prefixes: a=%q b=%q c=%q", v6a, v6b, v6c)
+	}
+
+	base := []ServiceUnlockResult{{ID: "netflix", Status: "unlocked", Unlocked: true, Region: "SG"}}
+	overlay := []ServiceUnlockResult{{ID: "claude", Status: "unlocked", Unlocked: true, Region: "SG"}, {ID: "netflix", Status: "untested"}}
+	merged := mergeServiceResultsByID(base, overlay)
+	var nfFound, clFound bool
+	for _, s := range merged {
+		if s.ID == "netflix" && s.Unlocked {
+			nfFound = true
+		}
+		if s.ID == "claude" && s.Unlocked {
+			clFound = true
+		}
+	}
+	if !nfFound || !clFound {
+		t.Fatalf("mergeServiceResultsByID lost unlocked result: nf=%v cl=%v", nfFound, clFound)
 	}
 }

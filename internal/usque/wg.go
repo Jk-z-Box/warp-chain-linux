@@ -205,49 +205,161 @@ func (m *Manager) RegisterWG(ctx context.Context) (*WGAccountConfig, error) {
 	return m.LoadWGAccount()
 }
 
+// SaveHostWGAccount persists the dedicated host kernel WireGuard account JSON.
+func (m *Manager) SaveHostWGAccount(acc *WGAccountConfig) error {
+	if acc == nil {
+		return fmt.Errorf("nil host wg account")
+	}
+	acc.normalizeDefaults()
+	p := m.wgHostAccountPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(acc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0600)
+}
+
+// LoadHostWGAccount loads the dedicated host kernel WireGuard account JSON if present.
+func (m *Manager) LoadHostWGAccount() (*WGAccountConfig, error) {
+	p := m.wgHostAccountPath()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var acc WGAccountConfig
+	if err := json.Unmarshal(data, &acc); err != nil {
+		return nil, err
+	}
+	if acc.PrivateKey == "" {
+		return nil, fmt.Errorf("host wg account has empty private_key")
+	}
+	acc.normalizeDefaults()
+	return &acc, nil
+}
+
+// RestoreHostWGAccount restores a previously backed-up host WG credential on rollback.
+func (m *Manager) RestoreHostWGAccount(prev *WGAccountConfig) error {
+	if prev == nil {
+		return nil
+	}
+	return m.SaveHostWGAccount(prev)
+}
+
+// ForceRegisterHostWG registers a fresh dedicated WireGuard account for kernel warp0,
+// returning (newAccount, previousAccount, nil) so callers can roll back on handshake failure.
+func (m *Manager) ForceRegisterHostWG(ctx context.Context) (*WGAccountConfig, *WGAccountConfig, error) {
+	snap := m.cfg.Snapshot()
+	if _, err := os.Stat(snap.Paths.WarpscoutBin); err != nil {
+		return nil, nil, fmt.Errorf("warpscout binary not found at %s: %w", snap.Paths.WarpscoutBin, err)
+	}
+	p := m.wgHostAccountPath()
+	var prevAcc *WGAccountConfig
+	var origHost []byte
+	hadOrigHost := false
+	if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
+		origHost = b
+		hadOrigHost = true
+		var parsed WGAccountConfig
+		if json.Unmarshal(b, &parsed) == nil && parsed.PrivateKey != "" {
+			parsed.normalizeDefaults()
+			prevAcc = &parsed
+		}
+	}
+
+	hostWorkDir := filepath.Join(snap.Paths.DataDir, "warpscout-host")
+	if err := os.MkdirAll(hostWorkDir, 0755); err != nil {
+		return nil, prevAcc, err
+	}
+	wsAccPath := filepath.Join(hostWorkDir, "warpscout-account.json")
+	var origWS []byte
+	hadOrigWS := false
+	if b, err := os.ReadFile(wsAccPath); err == nil && len(b) > 0 {
+		origWS = b
+		hadOrigWS = true
+	}
+	restoreFiles := func() {
+		if hadOrigHost {
+			_ = os.WriteFile(p, origHost, 0600)
+		}
+		if hadOrigWS {
+			_ = os.WriteFile(wsAccPath, origWS, 0600)
+		}
+	}
+
+	_ = os.Remove(wsAccPath)
+	cmd := exec.CommandContext(ctx, snap.Paths.WarpscoutBin, "register")
+	sysnet.ConfigureBypassCmd(cmd)
+	cmd.Dir = hostWorkDir
+	if snap.Network.BootstrapProxy != "" {
+		cmd.Env = append(os.Environ(),
+			"HTTP_PROXY="+snap.Network.BootstrapProxy,
+			"HTTPS_PROXY="+snap.Network.BootstrapProxy,
+		)
+	}
+	m.bus.Infof("usque", "Re-registering dedicated WARP WireGuard credential for kernel host egress (%s)", p)
+	if out, rErr := cmd.CombinedOutput(); rErr != nil {
+		restoreFiles()
+		return nil, prevAcc, fmt.Errorf("host warpscout register failed: %w: %s", rErr, strings.TrimSpace(string(out)))
+	}
+	wsData, readErr := os.ReadFile(wsAccPath)
+	if readErr != nil {
+		restoreFiles()
+		return nil, prevAcc, fmt.Errorf("read new host wg account: %w", readErr)
+	}
+	var newAcc WGAccountConfig
+	if err := json.Unmarshal(wsData, &newAcc); err != nil || newAcc.PrivateKey == "" {
+		restoreFiles()
+		return nil, prevAcc, fmt.Errorf("invalid new host wg account")
+	}
+	newAcc.normalizeDefaults()
+	if err := m.SaveHostWGAccount(&newAcc); err != nil {
+		restoreFiles()
+		return nil, prevAcc, err
+	}
+	return &newAcc, prevAcc, nil
+}
+
 // ForceRegisterWG registers a fresh free WARP WireGuard account via `warpscout register`,
 // backing up wg-account.json and warpscout-account.json and restoring on failure.
 func (m *Manager) ForceRegisterWG(ctx context.Context) (*WGAccountConfig, error) {
+	acc, _, err := m.ForceRegisterWGWithBackup(ctx)
+	return acc, err
+}
+
+// ForceRegisterWGWithBackup registers a fresh free WARP WireGuard account and returns a
+// restore closure so callers can pre-verify connectivity on a staging slot and roll back safely.
+func (m *Manager) ForceRegisterWGWithBackup(ctx context.Context) (*WGAccountConfig, func(), error) {
 	wgPath := m.wgAccountPath()
 	wsPath := m.warpscoutAccountPath()
-	wgBak := wgPath + ".bak"
-	wsBak := wsPath + ".bak"
+	var origWG, origWS []byte
 	hadWG, hadWS := false, false
 	if b, err := os.ReadFile(wgPath); err == nil && len(b) > 0 {
-		if os.WriteFile(wgBak, b, 0600) == nil {
-			hadWG = true
-		}
+		origWG = b
+		hadWG = true
 		_ = os.Remove(wgPath)
 	}
 	if b, err := os.ReadFile(wsPath); err == nil && len(b) > 0 {
-		if os.WriteFile(wsBak, b, 0600) == nil {
-			hadWS = true
-		}
+		origWS = b
+		hadWS = true
 		_ = os.Remove(wsPath)
+	}
+	restore := func() {
+		if hadWG {
+			_ = os.WriteFile(wgPath, origWG, 0600)
+		}
+		if hadWS {
+			_ = os.WriteFile(wsPath, origWS, 0600)
+		}
 	}
 	acc, err := m.RegisterWG(ctx)
 	if err != nil {
-		if hadWG {
-			if b, rErr := os.ReadFile(wgBak); rErr == nil {
-				_ = os.WriteFile(wgPath, b, 0600)
-			}
-			_ = os.Remove(wgBak)
-		}
-		if hadWS {
-			if b, rErr := os.ReadFile(wsBak); rErr == nil {
-				_ = os.WriteFile(wsPath, b, 0600)
-			}
-			_ = os.Remove(wsBak)
-		}
-		return nil, err
+		restore()
+		return nil, func() {}, err
 	}
-	if hadWG {
-		_ = os.Remove(wgBak)
-	}
-	if hadWS {
-		_ = os.Remove(wsBak)
-	}
-	return acc, nil
+	return acc, restore, nil
 }
 
 func formatCIDRAddr(addr, suffix string) string {

@@ -361,9 +361,9 @@ func ApplyKernelWGHostEgress(ctx context.Context, cfg KernelWGConfig) error {
 	return applyPolicyRoutingUnlocked(cfg.EgressMode)
 }
 
-// KernelWGLatestHandshakeAge returns the time elapsed since the last completed
-// WireGuard handshake on warp0, or (_, false) if no handshake has occurred yet.
-func KernelWGLatestHandshakeAge() (time.Duration, bool) {
+// KernelWGLatestHandshakeUnix returns the raw Unix timestamp of the latest completed
+// WireGuard handshake on warp0, or (0, false) if none has occurred yet.
+func KernelWGLatestHandshakeUnix() (int64, bool) {
 	if HostEgressEngine() != "kernel_wg" {
 		return 0, false
 	}
@@ -371,7 +371,13 @@ func KernelWGLatestHandshakeAge() (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	ts, ok := parseWGHandshakeOutput(string(out))
+	return parseWGHandshakeOutput(string(out))
+}
+
+// KernelWGLatestHandshakeAge returns the time elapsed since the last completed
+// WireGuard handshake on warp0, or (_, false) if no handshake has occurred yet.
+func KernelWGLatestHandshakeAge() (time.Duration, bool) {
+	ts, ok := KernelWGLatestHandshakeUnix()
 	if !ok {
 		return 0, false
 	}
@@ -389,10 +395,161 @@ func triggerWarp0Handshake(egressMode string) {
 	}
 	// Unmarked dialer sends a single packet out via table 51888 -> warp0
 	// to initiate the Noise handshake immediately without waiting for keepalive.
-	c, err := net.DialTimeout("tcp", target, 1500*time.Millisecond)
+	c, err := net.DialTimeout("tcp", target, 1200*time.Millisecond)
 	if err == nil {
 		_ = c.Close()
 	}
+}
+
+// WaitKernelWGHandshake triggers a handshake packet and polls latest-handshakes until a
+// timestamp strictly newer than prevUnix is observed or timeout elapses.
+// It must NOT be called while holding hostEgressOpMu.
+func WaitKernelWGHandshake(ctx context.Context, prevUnix int64, egressMode string, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	go triggerWarp0Handshake(egressMode)
+	deadline := time.Now().Add(timeout)
+	retriggered := false
+	start := time.Now()
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false
+		}
+		if ts, ok := KernelWGLatestHandshakeUnix(); ok && ts > 0 && ts > prevUnix {
+			return true
+		}
+		if !retriggered && time.Since(start) >= 1200*time.Millisecond {
+			retriggered = true
+			go triggerWarp0Handshake(egressMode)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	ts, ok := KernelWGLatestHandshakeUnix()
+	return ok && ts > 0 && ts > prevUnix
+}
+
+// ResetKernelWGListenPort rebinds warp0 to a fresh random ephemeral UDP source port
+// without deleting the interface or policy routing table 51888.
+func ResetKernelWGListenPort(egressMode string) error {
+	hostEgressOpMu.Lock()
+	defer hostEgressOpMu.Unlock()
+	if HostEgressEngine() != "kernel_wg" {
+		return nil
+	}
+	if _, err := runNetTool("wg", "set", HostEgressIface, "listen-port", "0"); err != nil {
+		return err
+	}
+	go triggerWarp0Handshake(egressMode)
+	return nil
+}
+
+// SwapKernelWGInPlace atomically swaps the private key, peer endpoint, and tunnel addresses
+// on an active kernel WireGuard warp0 interface without deleting warp0 or flushing table 51888,
+// eliminating route teardown downtime and native-IP leak windows.
+func SwapKernelWGInPlace(ctx context.Context, cfg KernelWGConfig) error {
+	hostEgressOpMu.Lock()
+	defer hostEgressOpMu.Unlock()
+
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("kernel WG swap requires root privileges")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if HostEgressEngine() != "kernel_wg" {
+		return fmt.Errorf("warp0 is not running kernel_wg")
+	}
+	if cfg.PrivateKey == "" || cfg.PeerPublicKey == "" || cfg.EndpointIP == "" || cfg.EndpointPort <= 0 {
+		return fmt.Errorf("incomplete kernel WG swap config")
+	}
+
+	tmpKey, err := os.CreateTemp("", ".wc-wg-key-*")
+	if err != nil {
+		return err
+	}
+	keyPath := tmpKey.Name()
+	_, wErr := tmpKey.WriteString(strings.TrimSpace(cfg.PrivateKey) + "\n")
+	_ = tmpKey.Chmod(0600)
+	_ = tmpKey.Close()
+	defer os.Remove(keyPath)
+	if wErr != nil {
+		return wErr
+	}
+
+	epStr := net.JoinHostPort(strings.Trim(cfg.EndpointIP, "[]"), strconv.Itoa(cfg.EndpointPort))
+	allowedIPs := "0.0.0.0/0,::/0"
+	switch cfg.EgressMode {
+	case "ipv4":
+		allowedIPs = "0.0.0.0/0"
+	case "ipv6":
+		allowedIPs = "::/0"
+	}
+
+	// Remove existing peers so Noise session resets cleanly.
+	if peersOut, pErr := exec.Command(findNetTool("wg"), "show", HostEgressIface, "peers").CombinedOutput(); pErr == nil {
+		for _, line := range strings.Split(string(peersOut), "\n") {
+			p := strings.TrimSpace(line)
+			if p != "" {
+				_, _ = runNetTool("wg", "set", HostEgressIface, "peer", p, "remove")
+			}
+		}
+	}
+
+	if _, err := runNetTool("wg", "set", HostEgressIface,
+		"private-key", keyPath,
+		"fwmark", fmt.Sprintf("0x%x", HostEgressMark),
+		"peer", cfg.PeerPublicKey,
+		"endpoint", epStr,
+		"allowed-ips", allowedIPs,
+		"persistent-keepalive", "25",
+	); err != nil {
+		return err
+	}
+
+	// Add/replace new addresses first, then remove stale addresses on warp0.
+	newV4 := ""
+	if cfg.EgressMode != "ipv6" {
+		newV4 = ensureCIDR(cfg.AddressV4, "/32")
+		if newV4 != "" {
+			if _, err := runNetTool("ip", "-4", "addr", "replace", newV4, "dev", HostEgressIface); err != nil {
+				return err
+			}
+		}
+	}
+	newV6 := ""
+	if cfg.EgressMode != "ipv4" {
+		newV6 = ensureCIDR(cfg.AddressV6, "/128")
+		if newV6 != "" {
+			if _, err := runNetTool("ip", "-6", "addr", "replace", newV6, "dev", HostEgressIface); err != nil {
+				return err
+			}
+		}
+	}
+	if iface, iErr := net.InterfaceByName(HostEgressIface); iErr == nil {
+		if addrs, aErr := iface.Addrs(); aErr == nil {
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok || ipNet.IP == nil || ipNet.IP.IsLinkLocalUnicast() {
+					continue
+				}
+				if ip4 := ipNet.IP.To4(); ip4 != nil {
+					cidr := ip4.String() + "/32"
+					if newV4 != "" && cidr != newV4 {
+						_ = exec.Command(findNetTool("ip"), "-4", "addr", "del", cidr, "dev", HostEgressIface).Run()
+					}
+				} else if len(ipNet.IP) == net.IPv6len {
+					cidr := ipNet.IP.String() + "/128"
+					if newV6 != "" && cidr != newV6 {
+						_ = exec.Command(findNetTool("ip"), "-6", "addr", "del", cidr, "dev", HostEgressIface).Run()
+					}
+				}
+			}
+		}
+	}
+
+	go triggerWarp0Handshake(cfg.EgressMode)
+	return nil
 }
 
 // UpdateKernelWGEndpoint atomically resets the peer Noise session on warp0 and rebinds

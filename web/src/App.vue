@@ -1749,7 +1749,7 @@ function egressLabel(mode: string) {
               </select>
             </div>
             <div class="form-row"><label>连续失效阈值 (次)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.fail_threshold" /></div>
-            <div class="form-row"><label>自动重获取冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
+            <div class="form-row"><label title="仅限制 Tier-3 免费账号重注册频率；Tier-1/2 换槽位首次 0 秒立即触发">重注册冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
             <div class="form-row"><label>单轮轮换试探上限 (1~6)</label><input class="input" type="number" min="1" max="6" v-model.number="sysConfig.scanner.unlock_monitor.max_refresh_attempts" /></div>
             <div class="form-row"><label>单服务 HTTP 超时 (秒)</label><input class="input" type="number" min="3" max="20" v-model.number="sysConfig.scanner.unlock_monitor.timeout_sec" /></div>
           </div>

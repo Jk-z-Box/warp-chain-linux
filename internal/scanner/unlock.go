@@ -898,6 +898,23 @@ func parseClaudeLoginResponse(statusCode int, location, body, loc, cfMitigated s
 	return "error", false, region, fmt.Sprintf("HTTP %d", statusCode), true
 }
 
+func resolveClaudeAPIResult(st string, ok bool, reg, detail string, apiStatus int) (string, bool, string, string) {
+	switch apiStatus {
+	case http.StatusTooManyRequests:
+		return "error", false, reg, "HTTP 429 rate limited"
+	case http.StatusForbidden, http.StatusUnavailableForLegalReasons:
+		return "blocked", false, reg, fmt.Sprintf("Web/API blocked (%d)", apiStatus)
+	case http.StatusUnauthorized:
+		if reg != "" && reg != "TOR" && !claudeSupportCountries[reg] {
+			return "blocked", false, reg, fmt.Sprintf("unsupported region (%s)", reg)
+		}
+		if st != "blocked" && (reg == "TOR" || (reg != "" && claudeSupportCountries[reg])) && strings.Contains(strings.ToLower(detail), "waf") {
+			return "unlocked", true, reg, fmt.Sprintf("API verified (%s)", reg)
+		}
+	}
+	return st, ok, reg, detail
+}
+
 func probeClaude(ctx context.Context, socksAddr string, ipVer int, timeout time.Duration, cache *dohResolverCache, res *StackUnlockResult) {
 	c := newStackUnlockReqClient(socksAddr, ipVer, timeout, false, cache)
 	loc := fetchTraceLocReq(ctx, c, "https://claude.ai/cdn-cgi/trace")
@@ -919,19 +936,13 @@ func probeClaude(ctx context.Context, socksAddr string, ipVer int, timeout time.
 		resp.Header.Get("cf-mitigated"),
 	)
 	if checkAPI {
-		// Cross-check Anthropic API status so we never blindly treat HTTP 403 as unlocked.
+		// Cross-check Anthropic API status so we accurately distinguish CF browser challenge from real IP/region blocks.
 		if ar, aErr := c.R().SetContext(ctx).
 			SetHeader("Accept", "application/json").
 			SetHeader("anthropic-version", "2023-06-01").
 			Get("https://api.anthropic.com/v1/models"); aErr == nil {
 			closeReqBody(ar)
-			if ar.StatusCode == http.StatusForbidden || ar.StatusCode == http.StatusUnavailableForLegalReasons {
-				res.Status, res.Unlocked, res.Region, res.Detail = "blocked", false, reg, fmt.Sprintf("Web/API blocked (%d)", ar.StatusCode)
-				return
-			}
-			if ar.StatusCode == http.StatusUnauthorized && strings.Contains(strings.ToLower(detail), "waf") {
-				detail = "Web WAF challenge (API reachable)"
-			}
+			st, ok, reg, detail = resolveClaudeAPIResult(st, ok, reg, detail, ar.StatusCode)
 		}
 	}
 	res.Status, res.Unlocked, res.Region, res.Detail = st, ok, reg, detail

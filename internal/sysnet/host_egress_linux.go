@@ -143,7 +143,13 @@ func cleanupHostEgressUnlocked() error {
 					continue
 				}
 				pref, pErr := strconv.Atoi(strings.TrimSpace(line[:colon]))
-				if pErr == nil && pref >= 20010 && pref <= 20090 {
+				if pErr != nil {
+					continue
+				}
+				if pref >= 20010 && pref <= 20090 {
+					prefs[pref] = true
+				} else if strings.Contains(line, "oif "+HostEgressIface) && (pref < 5210 || pref > 5270) {
+					// Clean up leftover detached sing-box TUN rules referencing warp0 without touching Tailscale (5210..5270).
 					prefs[pref] = true
 				}
 			}

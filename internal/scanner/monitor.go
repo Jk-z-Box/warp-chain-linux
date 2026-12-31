@@ -111,22 +111,28 @@ type Monitor struct {
 	lastStackCheckAt    time.Time
 	lastExitProbeAt      time.Time
 	lastHostEgressAt     time.Time
-	lastUnlockAt         time.Time
-	lastUnlockRefreshAt  time.Time
-	startedAt            time.Time
-	unlock               UnlockReport
-	kernelRepairTried     bool
-	hostEgressEndpoint    string
-	hostEgressEP          *store.Endpoint
-	hostEgressMTU         int
-	hostEgressMTUMu       sync.Mutex
+	lastUnlockAt           time.Time
+	lastUnlockRefreshAt    time.Time
+	lastUnlockTier12At     time.Time
+	unlockTier12FailStreak int
+	lastUnlockReregisterAt time.Time
+	lastUnlockRescanAt     time.Time
+	unlockRescanPending    bool
+	startedAt              time.Time
+	unlock                 UnlockReport
+	kernelRepairTried      bool
+	hostEgressEndpoint     string
+	hostEgressEP           *store.Endpoint
+	hostEgressMTU          int
+	hostEgressMTUMu        sync.Mutex
 	hostEgressFailCount      int
 	hostEgressSlowCount      int
 	hostEgressHealthyStreak  int
 	hostEgressLastMTUProbeAt time.Time
 	lastHostEgressProbeAt    time.Time
-	lastKernelWGKey       string
-	lastKernelEgressMode  string
+	lastKernelWGKey          string
+	lastKernelWGAcc          *usque.WGAccountConfig
+	lastKernelEgressMode     string
 
 	unlockTriggerMu       sync.Mutex
 	unlockDebounceTimer   *time.Timer
@@ -617,7 +623,9 @@ func (m *Monitor) ActivateEndpoint(ctx context.Context, ep store.Endpoint, reaso
 	m.syncDBSlotStatuses()
 	if snap.Warp.HostEgressEnabled {
 		if strings.Contains(reason, "Manual") || strings.Contains(reason, "Unlock monitor") {
-			_ = m.ForceSyncHostEgress(ctx, reason)
+			if heErr := m.ForceSyncHostEgressToEndpoint(ctx, &ep, reason); heErr != nil {
+				m.bus.Warnf("core", "warp0 同步至 %s 失败（已保持/回滚原端点）: %v", newLabel, heErr)
+			}
 		} else {
 			_ = m.SyncHostEgress(ctx)
 		}
@@ -812,9 +820,11 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 		targetKeys[endpointKey(ep)] = ep
 	}
 
-	// Stop pool slots that are no longer compatible or outside top-N targets (preserving primary if another isn't ready yet)
+	// Stop pool slots that are no longer compatible or outside top-N targets.
+	// NEVER stop the active primary before new slots are started and primary is switched away!
 	ready := m.usque.ReadyPoolSlots()
 	readyByKey := make(map[string]usque.SlotInfo, len(ready))
+	var stalePrimaryIdx int
 	for _, sl := range ready {
 		if sl.Endpoint == nil {
 			continue
@@ -824,9 +834,12 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 			readyByKey[k] = sl
 			continue
 		}
-		if sl.Role != "primary" || len(ready) > 1 {
-			m.usque.StopSlot(sl.Index)
+		if sl.Role == "primary" {
+			stalePrimaryIdx = sl.Index
+			readyByKey[k] = sl
+			continue
 		}
+		m.usque.StopSlot(sl.Index)
 	}
 	m.usque.DemoteExcessPoolSlots()
 
@@ -917,6 +930,13 @@ func (m *Monitor) ReconcilePoolSlots(ctx context.Context) {
 					m.ScheduleRealtimeUnlockCheck("主用槽位切换")
 				}
 			}
+		}
+	}
+
+	// Stop the stale old primary ONLY after primary has been safely switched to a new ready slot.
+	if stalePrimaryIdx != 0 {
+		if curP := m.usque.PrimaryInfo(); curP == nil || curP.Index != stalePrimaryIdx {
+			m.usque.StopSlot(stalePrimaryIdx)
 		}
 	}
 
@@ -1376,6 +1396,12 @@ func (m *Monitor) failoverFromPrimary(ctx context.Context, failed store.Endpoint
 		}
 	}
 	m.bus.Errorf("scanner", "Failover failed: no healthy standby or candidate endpoint available")
+}
+
+func (m *Monitor) IsScanRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.scan.Running
 }
 
 func (m *Monitor) TriggerScan(withSpeed bool) (bool, error) {
@@ -1869,6 +1895,16 @@ func (m *Monitor) executeScan(ctx context.Context, withSpeed bool) {
 		m.ReconcilePoolSlots(ctx)
 	}
 	_, _ = m.store.PruneStaleEndpoints(400)
+
+	// If Tier-4 unlock rescan was waiting for fresh endpoints, trigger a real-time unlock check now.
+	m.unlockTriggerMu.Lock()
+	pendingUnlock := m.unlockRescanPending
+	m.unlockRescanPending = false
+	m.unlockTriggerMu.Unlock()
+	if pendingUnlock && ctx.Err() == nil {
+		m.bus.Infof("unlock", "Tier-4 后台重优选扫描完成，触发新候选节点解锁复检")
+		m.ScheduleRealtimeUnlockCheck("后台重优选补库完成")
+	}
 }
 
 func (m *Monitor) PoolSnapshot() (healthy, exempt, cooldown []store.Endpoint, stats PoolStats) {
@@ -2050,10 +2086,20 @@ func (m *Monitor) SyncHostEgress(ctx context.Context) error {
 // ForceSyncHostEgress forces warp0 to switch to the best qualifying WG endpoint immediately
 // (used for manual node switches, unlock-driven rotations, and failover recovery).
 func (m *Monitor) ForceSyncHostEgress(ctx context.Context, reason string) error {
-	return m.syncHostEgress(ctx, true, "", reason)
+	return m.syncHostEgressWithTarget(ctx, true, "", nil, reason)
+}
+
+// ForceSyncHostEgressToEndpoint pins warp0 to the specified WG endpoint (if compatible)
+// and verifies handshake completion with automatic listen-port reset and rollback on failure.
+func (m *Monitor) ForceSyncHostEgressToEndpoint(ctx context.Context, targetEP *store.Endpoint, reason string) error {
+	return m.syncHostEgressWithTarget(ctx, true, "", targetEP, reason)
 }
 
 func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeKey, reason string) error {
+	return m.syncHostEgressWithTarget(ctx, forceSwitch, excludeKey, nil, reason)
+}
+
+func (m *Monitor) syncHostEgressWithTarget(ctx context.Context, forceSwitch bool, excludeKey string, targetEP *store.Endpoint, reason string) error {
 	m.hostEgressMu.Lock()
 	defer m.hostEgressMu.Unlock()
 
@@ -2074,6 +2120,7 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 		m.hostEgressHealthyStreak = 0
 		m.hostEgressLastMTUProbeAt = time.Time{}
 		m.lastKernelWGKey = ""
+		m.lastKernelWGAcc = nil
 		m.lastKernelEgressMode = ""
 		m.mu.Unlock()
 		if m.singbox.UseHostTUN() {
@@ -2111,28 +2158,56 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 			}
 			acc, accErr := m.usque.EnsureHostWGAccount(ctx)
 			if accErr == nil && acc != nil && acc.PrivateKey != "" {
+				curEngine := sysnet.HostEgressEngine()
 				m.mu.Lock()
-				sameBase := sysnet.HostEgressEngine() == "kernel_wg" &&
-					m.lastKernelWGKey == acc.PrivateKey &&
-					m.lastKernelEgressMode == snap.Warp.EgressIPMode
+				sameEngine := curEngine == "kernel_wg" && m.lastKernelEgressMode == snap.Warp.EgressIPMode
+				sameBase := sameEngine && m.lastKernelWGKey == acc.PrivateKey
 				prevEndpoint := m.hostEgressEndpoint
-				curEP := m.hostEgressEP
+				prevEP := m.hostEgressEP
+				prevAcc := m.lastKernelWGAcc
 				m.mu.Unlock()
 
 				// Sticky guard: keep current healthy kernel_wg endpoint untouched during routine pool switches.
-				if sameBase && !forceSwitch && curEP != nil && m.allowsEndpoint(*curEP, snap) &&
-					(excludeKey == "" || endpointKey(*curEP) != excludeKey) {
+				if sameBase && !forceSwitch && prevEP != nil && m.allowsEndpoint(*prevEP, snap) &&
+					(excludeKey == "" || endpointKey(*prevEP) != excludeKey) {
 					return nil
 				}
 
-				if wgEP := m.pickBestWGEndpointExcluding(snap, excludeKey); wgEP != nil {
+				var wgEP *store.Endpoint
+				if targetEP != nil && targetEP.Transport == "wg" && m.allowsEndpoint(*targetEP, snap) &&
+					(excludeKey == "" || endpointKey(*targetEP) != excludeKey) {
+					cp := *targetEP
+					wgEP = &cp
+				} else {
+					wgEP = m.pickBestWGEndpointExcluding(snap, excludeKey)
+				}
+				if wgEP != nil {
 					epLabel := fmt.Sprintf("%s:%d (wg)", wgEP.IP, wgEP.Port)
+					if sameBase && prevEndpoint == epLabel {
+						return nil
+					}
+					prevHandshake, _ := sysnet.KernelWGLatestHandshakeUnix()
 					var kErr error
 					var appliedMTU int
+					usedInPlace := false
+					didMutate := false
 					if sameBase {
-						if prevEndpoint != epLabel {
-							kErr = sysnet.UpdateKernelWGEndpoint(acc.PeerPublicKey, wgEP.IP, wgEP.Port, snap.Warp.EgressIPMode)
-						}
+						kErr = sysnet.UpdateKernelWGEndpoint(acc.PeerPublicKey, wgEP.IP, wgEP.Port, snap.Warp.EgressIPMode)
+						usedInPlace = true
+						didMutate = true
+					} else if sameEngine {
+						// Zero-downtime key/address/endpoint swap on live warp0 without deleting interface or table 51888!
+						kErr = sysnet.SwapKernelWGInPlace(ctx, sysnet.KernelWGConfig{
+							PrivateKey:    acc.PrivateKey,
+							PeerPublicKey: acc.PeerPublicKey,
+							EndpointIP:    wgEP.IP,
+							EndpointPort:  wgEP.Port,
+							AddressV4:     acc.IPv4,
+							AddressV6:     acc.IPv6,
+							EgressMode:    snap.Warp.EgressIPMode,
+						})
+						usedInPlace = true
+						didMutate = true
 					} else {
 						mtu := snap.Warp.WGMTU
 						if mtu < 1280 {
@@ -2154,30 +2229,71 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 							MTU:           mtu,
 							EgressMode:    snap.Warp.EgressIPMode,
 						})
+						didMutate = true
+					}
+					if kErr == nil && usedInPlace && didMutate {
+						// Verify handshake completes within 3s; if not, rebind ephemeral UDP source port and retry 3s.
+						hsOK := sysnet.WaitKernelWGHandshake(ctx, prevHandshake, snap.Warp.EgressIPMode, 3*time.Second)
+						if !hsOK && ctx.Err() == nil {
+							m.bus.Warnf("core", "warp0 切至 %s 3s 内未完成握手，尝试重置随机 UDP 源端口重试...", epLabel)
+							_ = sysnet.ResetKernelWGListenPort(snap.Warp.EgressIPMode)
+							hsOK = sysnet.WaitKernelWGHandshake(ctx, prevHandshake, snap.Warp.EgressIPMode, 3*time.Second)
+						}
+						if !hsOK {
+							if prevEP != nil {
+								// Roll back cleanly to previous working endpoint (and previous host WG key if changed).
+								keyChanged := !sameBase && prevAcc != nil && prevAcc.PrivateKey != ""
+								if keyChanged {
+									_ = sysnet.SwapKernelWGInPlace(ctx, sysnet.KernelWGConfig{
+										PrivateKey:    prevAcc.PrivateKey,
+										PeerPublicKey: prevAcc.PeerPublicKey,
+										EndpointIP:    prevEP.IP,
+										EndpointPort:  prevEP.Port,
+										AddressV4:     prevAcc.IPv4,
+										AddressV6:     prevAcc.IPv6,
+										EgressMode:    snap.Warp.EgressIPMode,
+									})
+									_ = m.usque.RestoreHostWGAccount(prevAcc)
+								} else {
+									peerKey := acc.PeerPublicKey
+									if prevAcc != nil && prevAcc.PeerPublicKey != "" {
+										peerKey = prevAcc.PeerPublicKey
+									}
+									_ = sysnet.UpdateKernelWGEndpoint(peerKey, prevEP.IP, prevEP.Port, snap.Warp.EgressIPMode)
+								}
+								m.bus.Errorf("core", "warp0 切至 %s 握手超时 (handshake_age=0s)，已自动回滚至 %s", epLabel, prevEndpoint)
+								return fmt.Errorf("warp0 handshake timeout on %s (rolled back to %s)", epLabel, prevEndpoint)
+							}
+							m.bus.Warnf("core", "warp0 切至 %s 握手超时 (handshake_age=0s)，无可用回滚端点", epLabel)
+						}
 					}
 					if kErr == nil {
 						cpEP := *wgEP
+						accCopy := *acc
 						m.mu.Lock()
 						m.lastKernelWGKey = acc.PrivateKey
+						m.lastKernelWGAcc = &accCopy
 						m.lastKernelEgressMode = snap.Warp.EgressIPMode
 						m.hostEgressEndpoint = epLabel
 						m.hostEgressEP = &cpEP
-						if !sameBase {
+						if !sameEngine {
 							m.hostEgressMTU = appliedMTU
 						}
 						m.hostEgressFailCount = 0
 						m.hostEgressSlowCount = 0
 						m.hostEgressHealthyStreak = 0
 						m.mu.Unlock()
-						if !sameBase {
+						if !sameEngine {
 							m.bus.Infof("core", "VPS 宿主机默认出口已启用内核 WireGuard 极速通道 (warp0 -> %s, mtu=%d, egress=%s, Tailscale/LAN 已旁路)",
 								epLabel, appliedMTU, snap.Warp.EgressIPMode)
 							if snap.Warp.HostEgressAutoMTU {
 								m.optimizeWarp0MTUAsync(cpEP, epLabel, snap.Warp.EgressIPMode, true, snap.Warp.WGMTU)
 							}
+						} else if !sameBase {
+							m.bus.Infof("core", "warp0 已原地热更新宿主机密钥与端点 %s -> %s (0拆网/0泄露, 原因: %s)", prevEndpoint, epLabel, reason)
 						} else if prevEndpoint != epLabel {
-							m.bus.Infof("core", "warp0 端点原子重握手切换 %s -> %s (原因: %s)", prevEndpoint, epLabel, reason)
-							if snap.Warp.HostEgressAutoMTU && (curEP == nil || curEP.IPVersion != wgEP.IPVersion || reason == "warp0 健康探活自愈") {
+							m.bus.Infof("core", "warp0 端点原子重握手切换 %s -> %s (握手验收通过, 原因: %s)", prevEndpoint, epLabel, reason)
+							if snap.Warp.HostEgressAutoMTU && (prevEP == nil || prevEP.IPVersion != wgEP.IPVersion || reason == "warp0 健康探活自愈") {
 								m.optimizeWarp0MTUAsync(cpEP, epLabel, snap.Warp.EgressIPMode, true, snap.Warp.WGMTU)
 							}
 						}
@@ -2193,6 +2309,7 @@ func (m *Monitor) syncHostEgress(ctx context.Context, forceSwitch bool, excludeK
 	_ = sysnet.DeleteKernelWGInterface()
 	m.mu.Lock()
 	m.lastKernelWGKey = ""
+	m.lastKernelWGAcc = nil
 	m.lastKernelEgressMode = ""
 	m.hostEgressEP = nil
 	m.hostEgressMTU = 0
