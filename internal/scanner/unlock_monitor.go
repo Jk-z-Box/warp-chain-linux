@@ -831,8 +831,8 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 		})
 
 		limit := maxAttempts
-		if limit < 6 {
-			limit = 6
+		if limit < 1 {
+			limit = 1
 		}
 		if limit > len(cands) {
 			limit = len(cands)
@@ -985,10 +985,14 @@ func (m *Monitor) refreshWARPExitForUnlockLocked(ctx context.Context, reason str
 	}
 
 	// Tier 4: Trigger background rescan (withSpeed=false, bypassed via eth0) if all tiers failed.
+	rescanCooldown := time.Duration(umCfg.RescanCooldownMin) * time.Minute
+	if rescanCooldown <= 0 {
+		rescanCooldown = 10 * time.Minute
+	}
 	m.unlockTriggerMu.Lock()
 	m.unlockTier12FailStreak++
 	m.lastUnlockTier12At = time.Now()
-	needRescan := ctx.Err() == nil && (m.lastUnlockRescanAt.IsZero() || time.Since(m.lastUnlockRescanAt) >= 10*time.Minute) && !m.IsScanRunning()
+	needRescan := umCfg.AutoRescan && ctx.Err() == nil && (m.lastUnlockRescanAt.IsZero() || time.Since(m.lastUnlockRescanAt) >= rescanCooldown) && !m.IsScanRunning()
 	if needRescan {
 		m.lastUnlockRescanAt = time.Now()
 		m.unlockRescanPending = true

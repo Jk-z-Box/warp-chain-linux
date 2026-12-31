@@ -1706,7 +1706,7 @@ function egressLabel(mode: string) {
           <div class="flex between wrap gap-2" style="margin-bottom:10px;">
             <div>
               <strong>5. 流媒体 / AI 解锁监控与自动重获取 WARP 出口策略</strong>
-              <div class="muted" style="font-size:12px;">支持关闭功能、自由多选必须解锁的服务；连续失败达到阈值后按「备用实时槽位 → 异地节点轮换 → 可选免费账号重注册」自动切换出口。</div>
+              <div class="muted" style="font-size:12px;">支持关闭功能、自由多选必须解锁的服务；连续失败达到阈值后按「Tier-1 全池并发快筛 → Tier-2 异网段轮换 → Tier-3 可选无损重注册 → Tier-4 后台重优选补库」自动恢复解锁（Tier-1/2 首次失效 0 秒立即触发，全灭短退避 1→3→5 分钟）。</div>
             </div>
             <button class="btn btn-sm btn-primary" @click="runUnlockCheck(true)">立即检测</button>
           </div>
@@ -1715,7 +1715,8 @@ function egressLabel(mode: string) {
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.realtime_event" /> 事件驱动实时监测（切节点 / 出口 IP 变化立即复测）</label>
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.switch_gate" /> 切主前解锁门控（延迟优选不切向未解锁槽位）</label>
             <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_refresh" /> 解锁失效自动重新获取 WARP 出口</label>
-            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_reregister" /> 节点轮换均失效时自动重注册免费 WARP 账号</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_reregister" /> 节点轮换均失效时自动重注册免费 WARP 账号 (Tier-3)</label>
+            <label><input type="checkbox" v-model="sysConfig.scanner.unlock_monitor.auto_rescan" /> 轮换均失效时自动触发后台重优选补库 (Tier-4)</label>
           </div>
           <div class="form-row">
             <label>自定义多选：必须保障解锁的服务（点击勾选）</label>
@@ -1744,13 +1745,14 @@ function egressLabel(mode: string) {
             <div class="form-row"><label>定时检测间隔 (分钟, ≥1)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.interval_min" /></div>
             <div class="form-row"><label>触发重新获取条件</label>
               <select class="input" v-model="sysConfig.scanner.unlock_monitor.trigger_mode">
-                <option value="any">任一必选服务失效即触发</option>
-                <option value="all">全部必选服务均失效才触发</option>
+                <option value="any">任一必选失效即触发</option>
+                <option value="all">全部必选失效才触发</option>
               </select>
             </div>
             <div class="form-row"><label>连续失效阈值 (次)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.fail_threshold" /></div>
-            <div class="form-row"><label title="仅限制 Tier-3 免费账号重注册频率；Tier-1/2 换槽位首次 0 秒立即触发">重注册冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
-            <div class="form-row"><label>单轮轮换试探上限 (1~6)</label><input class="input" type="number" min="1" max="6" v-model.number="sysConfig.scanner.unlock_monitor.max_refresh_attempts" /></div>
+            <div class="form-row"><label title="仅限制 Tier-3 免费账号重注册频率；Tier-1/2 换槽位首次 0 秒立即触发">Tier-3 重注册冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.refresh_cooldown_min" /></div>
+            <div class="form-row"><label title="Tier-1~3 均未解锁时，触发后台无测速重优选扫描的最小间隔">Tier-4 重优选冷却 (分钟)</label><input class="input" type="number" min="1" v-model.number="sysConfig.scanner.unlock_monitor.rescan_cooldown_min" /></div>
+            <div class="form-row"><label title="严格按此上限抽测数据库异网段节点；Tier-1 并发扫遍全部就绪备用槽位">Tier-2 异网段试探上限 (1~12)</label><input class="input" type="number" min="1" max="12" v-model.number="sysConfig.scanner.unlock_monitor.max_refresh_attempts" /></div>
             <div class="form-row"><label>单服务 HTTP 超时 (秒)</label><input class="input" type="number" min="3" max="20" v-model.number="sysConfig.scanner.unlock_monitor.timeout_sec" /></div>
           </div>
         </div>

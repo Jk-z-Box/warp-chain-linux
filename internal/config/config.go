@@ -113,12 +113,14 @@ type UnlockMonitorConfig struct {
 	TimeoutSec         int      `json:"timeout_sec"`
 	AutoRefresh        bool     `json:"auto_refresh"`
 	AutoReregister     bool     `json:"auto_reregister"`
+	AutoRescan         bool     `json:"auto_rescan"`          // Tier-4 background rescan when Tier-1~3 fail
 	RequiredServices   []string `json:"required_services"`
 	StackPolicy        string   `json:"stack_policy"`         // either (default) | both | ipv4 | ipv6
 	TriggerMode        string   `json:"trigger_mode"`         // any | all
 	FailThreshold      int      `json:"fail_threshold"`       // consecutive failures before refresh
-	RefreshCooldownMin int      `json:"refresh_cooldown_min"` // cooldown between auto refreshes
-	MaxRefreshAttempts int      `json:"max_refresh_attempts"` // max slots/candidates tested per refresh
+	RefreshCooldownMin int      `json:"refresh_cooldown_min"` // Tier-3 free account re-registration cooldown (min)
+	RescanCooldownMin  int      `json:"rescan_cooldown_min"`  // Tier-4 background rescan cooldown (min)
+	MaxRefreshAttempts int      `json:"max_refresh_attempts"` // Tier-2 diverse-subnet candidate attempts (1..12)
 }
 
 type ScannerConfig struct {
@@ -253,7 +255,7 @@ func Default() *AppConfig {
 
 func defaultScannerConfig() ScannerConfig {
 	return ScannerConfig{
-		SchemaVersion: 8,
+		SchemaVersion: 9,
 		Enabled:       true,
 
 		RandomIPs:       true,
@@ -348,12 +350,14 @@ func defaultScannerConfig() ScannerConfig {
 			TimeoutSec:         8,
 			AutoRefresh:        true,
 			AutoReregister:     false,
+			AutoRescan:         true,
 			RequiredServices:   []string{"chatgpt", "netflix"},
 			StackPolicy:        "either",
 			TriggerMode:        "any",
 			FailThreshold:      2,
 			RefreshCooldownMin: 15,
-			MaxRefreshAttempts: 3,
+			RescanCooldownMin:  10,
+			MaxRefreshAttempts: 6,
 		},
 
 		MinSpeedMbps:  2,
@@ -565,6 +569,17 @@ func (c *AppConfig) EnsureDefaults() {
 		c.Warp.HostEgressAutoMTU = true
 		sc.SchemaVersion = 8
 	}
+	// Migrate v1.7.5..v1.8.1 -> v1.8.2 (SchemaVersion < 9): Tier-4 auto_rescan & rescan_cooldown_min
+	if sc.SchemaVersion < 9 {
+		sc.UnlockMonitor.AutoRescan = true
+		if sc.UnlockMonitor.RescanCooldownMin <= 0 {
+			sc.UnlockMonitor.RescanCooldownMin = 10
+		}
+		if sc.UnlockMonitor.MaxRefreshAttempts == 3 {
+			sc.UnlockMonitor.MaxRefreshAttempts = 6
+		}
+		sc.SchemaVersion = 9
+	}
 	switch sc.UnlockMonitor.StackPolicy {
 	case "either", "both", "ipv4", "ipv6":
 	default:
@@ -593,10 +608,13 @@ func (c *AppConfig) EnsureDefaults() {
 	if sc.UnlockMonitor.RefreshCooldownMin < 1 {
 		sc.UnlockMonitor.RefreshCooldownMin = 15
 	}
+	if sc.UnlockMonitor.RescanCooldownMin < 1 {
+		sc.UnlockMonitor.RescanCooldownMin = 10
+	}
 	if sc.UnlockMonitor.MaxRefreshAttempts < 1 {
-		sc.UnlockMonitor.MaxRefreshAttempts = 3
-	} else if sc.UnlockMonitor.MaxRefreshAttempts > 6 {
 		sc.UnlockMonitor.MaxRefreshAttempts = 6
+	} else if sc.UnlockMonitor.MaxRefreshAttempts > 12 {
+		sc.UnlockMonitor.MaxRefreshAttempts = 12
 	}
 	sc.UnlockMonitor.RequiredServices = normalizeUnlockServices(sc.UnlockMonitor.RequiredServices)
 	if c.Warp.ActiveSlots < 2 {
